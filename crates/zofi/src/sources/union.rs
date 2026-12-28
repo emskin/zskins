@@ -351,14 +351,16 @@ impl Source for UnionSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    type ActivationLog = Arc<Mutex<Vec<(&'static str, usize)>>>;
 
     /// Deterministic fixture: carries (label, weight, score) tuples and
     /// records every `activate` for assertions. Substring-filters on query.
     struct StubSource {
         name: &'static str,
         items: Vec<(&'static str, i32, i32)>,
-        activate_log: RefCell<Vec<(&'static str, usize)>>,
+        activate_log: ActivationLog,
         layout: Layout,
         banner_text: Option<&'static str>,
     }
@@ -368,7 +370,7 @@ mod tests {
             Self {
                 name,
                 items,
-                activate_log: RefCell::new(Vec::new()),
+                activate_log: ActivationLog::default(),
                 layout: Layout::List,
                 banner_text: None,
             }
@@ -419,7 +421,7 @@ mod tests {
             unimplemented!("render not exercised in unit tests")
         }
         fn activate(&self, ix: usize) -> ActivateOutcome {
-            self.activate_log.borrow_mut().push((self.name, ix));
+            self.activate_log.lock().unwrap().push((self.name, ix));
             ActivateOutcome::Quit
         }
         fn layout(&self) -> Layout {
@@ -527,55 +529,19 @@ mod tests {
 
     #[test]
     fn activate_routes_to_correct_child() {
-        // Grab handles before boxing so we can inspect the log after activate.
-        let a = std::rc::Rc::new(StubSource::new("a", vec![("apple", 0, 0)]));
-        let b = std::rc::Rc::new(StubSource::new("b", vec![("bee", 100, 0)]));
-
-        // Adapter because Box<dyn Source> needs ownership — wrap Rc so the
-        // test retains read access to the activate_log.
-        struct RcWrap(std::rc::Rc<StubSource>);
-        impl Source for RcWrap {
-            fn name(&self) -> &'static str {
-                self.0.name()
-            }
-            fn icon(&self) -> &'static str {
-                self.0.icon()
-            }
-            fn placeholder(&self) -> &'static str {
-                self.0.placeholder()
-            }
-            fn empty_text(&self) -> &'static str {
-                self.0.empty_text()
-            }
-            fn filter(&self, q: &str) -> Vec<usize> {
-                self.0.filter(q)
-            }
-            fn filter_scored(&self, q: &str) -> Vec<(usize, i32)> {
-                self.0.filter_scored(q)
-            }
-            fn weight(&self, ix: usize) -> i32 {
-                self.0.weight(ix)
-            }
-            fn render_item(&self, ix: usize, sel: bool, theme: &ztheme::Theme) -> AnyElement {
-                self.0.render_item(ix, sel, theme)
-            }
-            fn activate(&self, ix: usize) -> ActivateOutcome {
-                self.0.activate(ix)
-            }
-        }
-
-        let u = UnionSource::new(vec![
-            Box::new(RcWrap(a.clone())),
-            Box::new(RcWrap(b.clone())),
-        ]);
+        let a = StubSource::new("a", vec![("apple", 0, 0)]);
+        let b = StubSource::new("b", vec![("bee", 100, 0)]);
+        let a_log = a.activate_log.clone();
+        let b_log = b.activate_log.clone();
+        let u = UnionSource::new(vec![Box::new(a), Box::new(b)]);
         u.filter("");
         // Virtual 0 should route to b[0] (weight 100 wins).
         u.activate(0);
-        assert_eq!(a.activate_log.borrow().as_slice(), &[]);
-        assert_eq!(b.activate_log.borrow().as_slice(), &[("b", 0)]);
+        assert_eq!(a_log.lock().unwrap().as_slice(), &[]);
+        assert_eq!(b_log.lock().unwrap().as_slice(), &[("b", 0)]);
         // Virtual 1 routes to a[0].
         u.activate(1);
-        assert_eq!(a.activate_log.borrow().as_slice(), &[("a", 0)]);
+        assert_eq!(a_log.lock().unwrap().as_slice(), &[("a", 0)]);
     }
 
     #[test]

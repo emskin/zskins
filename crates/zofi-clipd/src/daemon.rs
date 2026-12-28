@@ -238,25 +238,18 @@ fn apply_request(
     qh: &QueueHandle<State>,
 ) -> Response {
     match req {
-        Request::Activate { uuid, mime } => match db.get(&uuid) {
-            Ok(Some(entry)) => {
-                let target_mime = mime.unwrap_or_else(|| entry.primary_mime.clone());
-                let Some(content) = entry.content_for(&target_mime) else {
-                    return Response::Error {
-                        message: format!("mime {target_mime} not stored for {uuid}"),
-                    };
-                };
-                let content = content.to_vec();
+        Request::Activate { uuid, mime } => match db.get_mime(&uuid, mime.as_deref(), None) {
+            Ok(Some(selected)) => {
                 if let Err(e) = db.touch(&uuid) {
                     return Response::Error {
                         message: format!("touch: {e:#}"),
                     };
                 }
-                hold_selection(state, device, manager, qh, target_mime, content);
+                hold_selection(state, device, manager, qh, selected.mime, selected.content);
                 Response::Ok
             }
             Ok(None) => Response::Error {
-                message: format!("uuid {uuid} not found"),
+                message: format!("item or requested mime not found for {uuid}"),
             },
             Err(e) => Response::Error {
                 message: format!("db get: {e:#}"),

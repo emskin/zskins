@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, Image};
 use ztheme::Theme;
 
+#[derive(Clone)]
 pub enum Preview {
     Text(String),
     /// Plain text + a language hint for syntax highlighting (e.g. "rs", "py").
@@ -21,6 +22,7 @@ pub enum Preview {
     Inspector(InspectorCard),
 }
 
+#[derive(Clone)]
 pub struct InspectorCard {
     pub icon: Option<Arc<Image>>,
     pub title: String,
@@ -28,6 +30,7 @@ pub struct InspectorCard {
     pub rows: Vec<InspectorRow>,
 }
 
+#[derive(Clone)]
 pub struct InspectorRow {
     pub label: String,
     pub value: String,
@@ -36,10 +39,11 @@ pub struct InspectorRow {
 }
 
 /// What the launcher does after `activate` / `activate_with_mime` returns.
-#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ActivateOutcome {
     /// Quit zofi. Standard launch / paste / open behavior.
     Quit,
+    /// Release the launcher surface before waiting on the clipboard daemon.
+    Clipboard(zofi_clipd::ipc::Request),
     /// Stay open and refresh the listing. Source has mutated its own state
     /// (e.g. file picker navigated into a directory).
     Refresh,
@@ -88,7 +92,7 @@ pub enum Layout {
 }
 
 /// A data source the launcher lists, filters, renders, and activates.
-pub trait Source: 'static {
+pub trait Source: Send + 'static {
     fn name(&self) -> &'static str;
     /// Single Unicode glyph used in the source switcher bar.
     fn icon(&self) -> &'static str;

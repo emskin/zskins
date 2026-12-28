@@ -98,10 +98,8 @@ fn decode_utf16_if_likely(bytes: &[u8]) -> Option<String> {
         }
         bytes
     };
-    let units: Vec<u16> = stripped
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let (pairs, _) = stripped.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let s = String::from_utf16(&units).ok()?;
     Some(s.trim_end_matches('\0').to_string())
 }

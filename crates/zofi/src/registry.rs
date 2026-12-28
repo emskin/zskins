@@ -1,25 +1,48 @@
-//! Runtime list of launcher sources.
-//!
-//! Replaces the old compile-time `SOURCES` const so that some sources
-//! (notably [`crate::sources::windows::WindowsSource`], which captures a live
-//! Wayland connection) can be built once at startup and then handed to the
-//! launcher. Construction-by-factory was OK when every source was a
-//! self-contained `load()` call, but breaks down once a source needs an
-//! external resource that can only be acquired once.
+//! Launcher tabs have stable metadata. Heavy sources can be populated once,
+//! in the background, the first time the user selects their tab.
 
 use std::sync::Arc;
 
-use crate::source::Source;
+use crate::source::{ActivateOutcome, Layout, Source, SourceMeta};
 use crate::usage::UsageTracker;
 
-/// One row in the source switcher bar plus the live `Source` it drives.
+pub type LoadedSource = (Box<dyn Source>, Option<Arc<UsageTracker>>);
+type Loader = Box<dyn FnOnce() -> LoadedSource + Send>;
+
 pub struct SourceEntry {
     pub source: Box<dyn Source>,
+    loader: Option<Loader>,
+    loading: bool,
 }
 
 impl SourceEntry {
     pub fn from_source(source: Box<dyn Source>) -> Self {
-        Self { source }
+        Self {
+            source,
+            loader: None,
+            loading: false,
+        }
+    }
+
+    pub fn deferred(
+        meta: SourceMeta,
+        children: Vec<SourceMeta>,
+        placeholder: &'static str,
+        load: impl FnOnce() -> LoadedSource + Send + 'static,
+    ) -> Self {
+        Self {
+            source: Box::new(Pending {
+                meta,
+                children,
+                placeholder,
+            }),
+            loader: Some(Box::new(load)),
+            loading: true,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
     }
 
     pub fn name(&self) -> &'static str {
@@ -28,6 +51,46 @@ impl SourceEntry {
 
     pub fn icon(&self) -> &'static str {
         self.source.icon()
+    }
+}
+
+/// Keep the switcher, shortcuts and search input usable during a load.
+struct Pending {
+    meta: SourceMeta,
+    children: Vec<SourceMeta>,
+    placeholder: &'static str,
+}
+
+impl Source for Pending {
+    fn name(&self) -> &'static str {
+        self.meta.name
+    }
+    fn icon(&self) -> &'static str {
+        self.meta.icon
+    }
+    fn prefix(&self) -> Option<char> {
+        self.meta.prefix
+    }
+    fn sub_sources(&self) -> Vec<SourceMeta> {
+        self.children.clone()
+    }
+    fn placeholder(&self) -> &'static str {
+        self.placeholder
+    }
+    fn empty_text(&self) -> &'static str {
+        "Loading…"
+    }
+    fn layout(&self) -> Layout {
+        Layout::ListAndPreview
+    }
+    fn filter(&self, _: &str) -> Vec<usize> {
+        Vec::new()
+    }
+    fn render_item(&self, _: usize, _: bool, _: &ztheme::Theme) -> gpui::AnyElement {
+        unreachable!("pending sources have no rows")
+    }
+    fn activate(&self, _: usize) -> ActivateOutcome {
+        unreachable!("pending sources have no rows")
     }
 }
 
@@ -74,6 +137,17 @@ impl SourceRegistry {
 
     pub fn get(&self, ix: usize) -> &SourceEntry {
         &self.entries[ix]
+    }
+
+    pub fn take_loader(&mut self, ix: usize) -> Option<Loader> {
+        self.entries[ix].loader.take()
+    }
+
+    pub fn install(&mut self, ix: usize, (source, tracker): LoadedSource) {
+        if tracker.is_some() {
+            self.tracker = tracker;
+        }
+        self.entries[ix] = SourceEntry::from_source(source);
     }
 
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, SourceEntry> {
@@ -159,6 +233,29 @@ mod tests {
     fn registry_without_tracker_returns_none() {
         let r = SourceRegistry::new(vec![entry("a")]);
         assert!(r.tracker().is_none());
+    }
+
+    #[test]
+    fn deferred_tab_keeps_metadata_and_loads_only_once() {
+        let meta = SourceMeta {
+            name: "later",
+            icon: "x",
+            prefix: None,
+        };
+        let pending = SourceEntry::deferred(meta, vec![], "Search", || {
+            (Box::new(StubSource("later")), None)
+        });
+        let mut r = SourceRegistry::new(vec![entry("ready"), pending]);
+        assert_eq!(r.position("later"), Some(1));
+        assert!(r.take_loader(0).is_none());
+        assert_eq!(r.get(1).source.placeholder(), "Search");
+        let load = r.take_loader(1).unwrap();
+        assert!(r.get(1).is_loading());
+        assert!(r.take_loader(1).is_none());
+        r.install(1, load());
+        assert!(!r.get(1).is_loading());
+        assert!(r.take_loader(1).is_none());
+        assert_eq!(r.position("later"), Some(1));
     }
 
     #[test]

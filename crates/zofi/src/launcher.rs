@@ -252,12 +252,8 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
-        // Wire pulses for every source up-front. Sources are built before the
-        // launcher (in main) so we can't lazy-init them here, and async
-        // sources need their pulse channel hooked into our cx the moment they
-        // exist.
-        for entry in registry.iter_mut() {
-            wire_pulse(entry.source.as_mut(), cx);
+        for (ix, entry) in registry.iter_mut().enumerate() {
+            wire_pulse(ix, entry.source.as_mut(), cx);
         }
         let active = initial.min(registry.len().saturating_sub(1));
         let active_source = registry.get(active).source.as_ref();
@@ -302,7 +298,7 @@ impl Launcher {
 
         window.focus(&text_input.focus_handle(cx), cx);
 
-        let launcher = Self {
+        let mut launcher = Self {
             registry,
             active,
             filtered,
@@ -333,7 +329,30 @@ impl Launcher {
         })
         .detach();
 
+        launcher.load_active(cx);
         launcher
+    }
+
+    fn load_active(&mut self, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(load) = self.registry.take_loader(ix) else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move { load() });
+        cx.spawn(async move |weak, cx| {
+            let mut loaded = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                wire_pulse(ix, loaded.0.as_mut(), cx);
+                this.registry.install(ix, loaded);
+                // The user may have switched tabs or typed while we waited.
+                if this.active == ix {
+                    this.source().set_sub_filter(this.sub_filter);
+                    this.refilter(this.text_input.read(cx).content());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_mime_cache(&mut self) {
@@ -400,6 +419,7 @@ impl Launcher {
     /// callback (tab click / empty backspace) correct: the closure runs
     /// next tick on a clean stack.
     fn finish_slot_switch(&mut self, cx: &mut Context<Self>) {
+        self.load_active(cx);
         let placeholder = self.source().placeholder();
         self.last_query = String::new();
         let text_input = self.text_input.clone();
@@ -506,7 +526,10 @@ impl Launcher {
         cx.notify();
     }
 
-    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.registry.get(self.active).is_loading() {
+            return;
+        }
         // Capture the MRU key before activate — activate may mutate source
         // state (file picker navigation), so reading item_key afterwards is
         // racy. The pair is `(source_name, item_key)` and is keyed on the
@@ -538,6 +561,20 @@ impl Launcher {
         }
         match outcome {
             ActivateOutcome::Quit => cx.quit(),
+            ActivateOutcome::Clipboard(request) => {
+                // Release the exclusive Wayland surface immediately, even if
+                // clipd is still draining an offer from a slow application.
+                cx.set_quit_mode(gpui::QuitMode::Explicit);
+                window.remove_window();
+                let task = cx.background_executor().spawn(async move {
+                    crate::sources::clipboard::activate(request);
+                });
+                cx.spawn(async move |_, cx| {
+                    task.await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
             ActivateOutcome::Refresh => {
                 self.text_input
                     .update(cx, |input, cx| input.set_text("", cx));
@@ -1739,19 +1776,17 @@ fn key_hint(label: &str, keys: &[&str], primary: bool, t: &Theme) -> gpui::Div {
     row
 }
 
-/// Subscribe to a source's growth pulses and re-render on each. Used by
-/// async sources (filesystem walk, future network fetches) so the UI
-/// reflects new entries as they arrive — fzf-style.
-/// Subscribe to a source's growth pulses and refresh the filtered list,
-/// preserving the user's cursor position. Used by sources that grow
-/// asynchronously (filesystem walk).
-fn wire_pulse(source: &mut dyn Source, cx: &mut Context<Launcher>) {
+/// A background update from an inactive tab must not re-filter the active one.
+fn wire_pulse(ix: usize, source: &mut dyn Source, cx: &mut Context<Launcher>) {
     let Some(rx) = source.take_pulse() else {
         return;
     };
     cx.spawn(async move |weak, cx| {
         while rx.recv().await.is_ok() {
             let updated = weak.update(cx, |this, cx| {
+                if this.active != ix {
+                    return;
+                }
                 let query = this.text_input.read(cx).content().clone();
                 this.refilter(&query);
                 cx.notify();

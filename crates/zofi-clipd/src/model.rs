@@ -29,6 +29,17 @@ impl fmt::Display for Kind {
     }
 }
 
+/// Enough to search, render a row and choose a MIME without loading any payload.
+#[derive(Debug)]
+pub struct EntrySummary {
+    pub uuid: String,
+    pub kind: Kind,
+    pub primary_mime: String,
+    pub preview: Option<String>,
+    pub mimes: Vec<String>,
+    pub image_bytes: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     /// Stable identifier per unique item. Reused on dedup of the primary mime.

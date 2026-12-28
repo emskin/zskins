@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use gpui::{div, img, prelude::*, AnyElement, FontWeight, ObjectFit};
 
-use crate::source::{ActivateOutcome, InspectorCard, InspectorRow, Layout, Preview, Source};
+use crate::source::{
+    ActivateOutcome, InspectorCard, InspectorRow, Layout, Preview, Source, SourceMeta,
+};
 use crate::theme;
 use crate::usage::UsageTracker;
 
@@ -23,6 +25,14 @@ pub struct AppsSource {
 }
 
 impl AppsSource {
+    pub const META: SourceMeta = SourceMeta {
+        name: SOURCE_NAME,
+        icon: "▣",
+        prefix: Some('>'),
+    };
+
+    pub const PLACEHOLDER: &str = "Search applications...";
+
     pub fn load(tracker: Arc<UsageTracker>) -> Self {
         let entries = desktop::load_entries();
         tracing::info!("loaded {} desktop entries", entries.len());
@@ -40,19 +50,19 @@ impl AppsSource {
 
 impl Source for AppsSource {
     fn name(&self) -> &'static str {
-        SOURCE_NAME
+        Self::META.name
     }
 
     fn icon(&self) -> &'static str {
-        "▣"
+        Self::META.icon
     }
 
     fn prefix(&self) -> Option<char> {
-        Some('>')
+        Self::META.prefix
     }
 
     fn placeholder(&self) -> &'static str {
-        "Search applications..."
+        Self::PLACEHOLDER
     }
 
     fn empty_text(&self) -> &'static str {

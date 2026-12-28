@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,9 @@ pub enum Response {
 
 pub fn send(req: &Request) -> Result<Response, IpcError> {
     let mut stream = UnixStream::connect(paths::sock_path()).map_err(IpcError::Connect)?;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
     bincode::serialize_into(&mut stream, req)?;
     stream.flush()?;
     let resp: Response = bincode::deserialize_from(&mut stream)?;

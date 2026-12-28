@@ -29,7 +29,7 @@ use gpui::{div, prelude::*, AnyElement, FontWeight, Image, ImageFormat, ObjectFi
 
 use crate::source::{
     ActivateOutcome, InspectorCard, InspectorRow, Layout, Preview, PreviewChrome, PreviewPill,
-    Source,
+    Source, SourceMeta,
 };
 use crate::sources::icon as shared_icon;
 use crate::theme;
@@ -141,6 +141,12 @@ pub struct WindowsSource {
 }
 
 impl WindowsSource {
+    pub const META: SourceMeta = SourceMeta {
+        name: SOURCE_NAME,
+        icon: "◱",
+        prefix: Some('@'),
+    };
+
     /// Production entry: wire to a live `zwindows::Client`. Spawns a thread
     /// that consumes events and coalesces them into a single pulse per batch.
     ///
@@ -449,15 +455,15 @@ fn row_update_in_place(dst: &mut WindowRow, src: WindowRow) {
 
 impl Source for WindowsSource {
     fn name(&self) -> &'static str {
-        SOURCE_NAME
+        Self::META.name
     }
 
     fn icon(&self) -> &'static str {
-        "◱"
+        Self::META.icon
     }
 
     fn prefix(&self) -> Option<char> {
-        Some('@')
+        Self::META.prefix
     }
 
     fn placeholder(&self) -> &'static str {

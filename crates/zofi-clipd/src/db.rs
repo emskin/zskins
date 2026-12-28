@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
-use crate::model::{Entry, Kind, MimeContent};
+use crate::model::{Entry, EntrySummary, Kind, MimeContent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -64,6 +64,18 @@ impl RecordResult {
 }
 
 impl Db {
+    /// The launcher only reads history. Leave schema creation and WAL setup
+    /// to the daemon so an existing writer cannot stall startup on a write.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+            |source| DbError::Open {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+        Ok(Self { conn })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
@@ -149,6 +161,82 @@ impl Db {
             params![now, uuid],
         )?;
         Ok(())
+    }
+
+    /// Apply LIMIT to items before expanding their MIME names. SQLite can
+    /// read length(BLOB) from the record header without reading its contents.
+    pub fn list_summaries(&self, limit: usize) -> Result<Vec<EntrySummary>> {
+        let mut stmt = self.conn.prepare(
+            "WITH recent AS (
+                 SELECT rowid AS id, uuid, kind, primary_mime, preview, last_used_at
+                 FROM items ORDER BY last_used_at DESC, rowid LIMIT ?1
+             )
+             SELECT i.uuid, i.kind, i.primary_mime, i.preview, m.mime,
+                    CASE WHEN i.kind = 'image' AND m.mime = i.primary_mime
+                         THEN length(m.content) END
+             FROM recent i LEFT JOIN mimes m ON m.item_uuid = i.uuid
+             ORDER BY i.last_used_at DESC, i.id, m.mime",
+        )?;
+        let mut rows = stmt.query([limit])?;
+        let mut entries: Vec<EntrySummary> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let uuid: String = row.get(0)?;
+            if entries.last().is_none_or(|entry| entry.uuid != uuid) {
+                entries.push(EntrySummary {
+                    uuid,
+                    kind: Kind::parse(&row.get::<_, String>(1)?).unwrap_or(Kind::Text),
+                    primary_mime: row.get(2)?,
+                    preview: row.get(3)?,
+                    mimes: Vec::new(),
+                    image_bytes: 0,
+                });
+            }
+            let entry = entries.last_mut().unwrap();
+            if let Some(mime) = row.get(4)? {
+                entry.mimes.push(mime);
+            }
+            if let Some(size) = row.get(5)? {
+                entry.image_bytes = size;
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Read exactly one representation. Only text previews use a byte limit.
+    pub fn get_mime(
+        &self,
+        uuid: &str,
+        mime: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Option<MimeContent>> {
+        // Open the blob while the SELECT still pins its snapshot. A prune
+        // cannot recycle this rowid between the lookup and the read.
+        let selected = self
+            .conn
+            .query_row(
+                "SELECT m.rowid, m.mime
+                 FROM items i JOIN mimes m ON m.item_uuid = i.uuid
+                 WHERE i.uuid = ?1 AND m.mime = coalesce(?2, i.primary_mime)",
+                params![uuid, mime],
+                |row| {
+                    let blob = self.conn.blob_open(
+                        rusqlite::DatabaseName::Main,
+                        "mimes",
+                        "content",
+                        row.get(0)?,
+                        true,
+                    )?;
+                    let size = limit.unwrap_or(usize::MAX).min(blob.len());
+                    let mut content = vec![0; size];
+                    blob.read_at_exact(&mut content, 0)?;
+                    Ok(MimeContent {
+                        mime: row.get(1)?,
+                        content,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(selected)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<Entry>> {
@@ -290,4 +378,96 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn summaries_limit_items_before_expanding_sorted_mimes() {
+        let db = fixture();
+        db.record_with_ts(Kind::Text, "text/plain", b"old", Some("old"), &[], 10)
+            .unwrap();
+        let image = db
+            .record_with_ts(
+                Kind::Image,
+                "image/png",
+                &vec![42; 1_000_000],
+                None,
+                &[MimeContent {
+                    mime: "image/jpeg".into(),
+                    content: vec![1, 2],
+                }],
+                20,
+            )
+            .unwrap()
+            .uuid();
+        let text = db
+            .record_with_ts(
+                Kind::Text,
+                "text/plain",
+                b"line one\ntwo",
+                Some("line one"),
+                &[],
+                20,
+            )
+            .unwrap()
+            .uuid();
+
+        assert!(db.list_summaries(0).unwrap().is_empty());
+        let page = db.list_summaries(2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].uuid, image);
+        assert_eq!(page[0].kind, Kind::Image);
+        assert_eq!(page[0].image_bytes, 1_000_000);
+        assert_eq!(page[0].mimes, ["image/jpeg", "image/png"]);
+        assert_eq!(page[1].uuid, text);
+        assert_eq!(page[1].preview.as_deref(), Some("line one"));
+        assert_eq!(page[1].mimes, ["text/plain"]);
+    }
+
+    #[test]
+    fn selected_mime_is_bounded_only_for_previews_and_handles_pruning() {
+        let db = fixture();
+        let uuid = db
+            .record(
+                Kind::Text,
+                "text/plain",
+                b"complete",
+                Some("complete"),
+                &[MimeContent {
+                    mime: "text/html".into(),
+                    content: b"<p>complete</p>".to_vec(),
+                }],
+            )
+            .unwrap()
+            .uuid();
+
+        let preview = db
+            .get_mime(&uuid, Some("text/html"), Some(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.content, b"<p>");
+        let full = db.get_mime(&uuid, None, None).unwrap().unwrap();
+        assert_eq!(full.mime, "text/plain");
+        assert_eq!(full.content, b"complete");
+        let html = db
+            .get_mime(&uuid, Some("text/html"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(html.content, b"<p>complete</p>");
+        assert!(db
+            .get_mime(&uuid, Some("text/unknown"), None)
+            .unwrap()
+            .is_none());
+        db.prune(0).unwrap();
+        assert!(db.get_mime(&uuid, None, None).unwrap().is_none());
+    }
 }
