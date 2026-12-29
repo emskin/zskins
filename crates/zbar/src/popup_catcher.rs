@@ -14,8 +14,8 @@
 //! first.
 
 use gpui::{
-    div, layer_shell::*, prelude::*, App, AppContext, Bounds, Context, Global, MouseButton,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, layer_shell::*, prelude::*, App, AppContext, Bounds, Context, Global, MouseButton, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use std::sync::Arc;
 
@@ -53,8 +53,11 @@ pub fn open_catchers(
     on_dismiss: DismissFn,
 ) -> Vec<WindowHandle<PopupCatcher>> {
     let mut handles = Vec::new();
-    for display in cx.displays() {
-        let id = display.id();
+    let displays: Vec<_> = cx
+        .global::<crate::outputs::BarWindows>()
+        .live_displays()
+        .collect();
+    for id in displays {
         let opts = WindowOptions {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds::maximized(Some(id), cx))),
@@ -154,6 +157,22 @@ pub fn dismiss_others(cx: &mut App, self_kind: PopupKind) {
     });
 }
 
+/// On output loss the popup owner may already have gone away. Remove
+/// any remaining transparent input surfaces on the other monitors too.
+pub fn dismiss_all(cx: &mut App) {
+    if let Some(reg) = cx.try_global::<PopupRegistry>() {
+        for (_, tx) in &reg.entries {
+            let _ = tx.try_send(());
+        }
+    }
+    let catchers = cx
+        .windows()
+        .iter()
+        .filter_map(|h| h.downcast::<PopupCatcher>())
+        .collect();
+    close_catchers(cx, catchers);
+}
+
 /// Convenience for popup modules: register a unit-channel with the hub and
 /// spawn a relay task that invokes `on_close` against the owning entity on
 /// every signal. Returns the [`PopupKind`] token (for `dismiss_others`) plus
@@ -177,5 +196,11 @@ where
     })
     .detach();
     let kind = register(cx, tx.clone());
+    cx.on_release(move |_, cx| {
+        cx.global_mut::<PopupRegistry>()
+            .entries
+            .retain(|(k, _)| *k != kind);
+    })
+    .detach();
     (kind, tx)
 }

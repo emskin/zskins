@@ -141,27 +141,24 @@ struct RawOutputRect {
 #[derive(Deserialize)]
 struct RawOutput {
     name: String,
+    active: bool,
     rect: RawOutputRect,
 }
 
-/// Query sway for output rects, returning a list of (name, logical_width).
-pub fn query_output_widths() -> Vec<(String, f32)> {
-    let Ok(mut conn) = SwayConn::connect() else {
-        return Vec::new();
-    };
-    if conn.send(MSG_GET_OUTPUTS, b"").is_err() {
-        return Vec::new();
-    }
-    let Ok((_ty, payload)) = conn.read_message() else {
-        return Vec::new();
-    };
-    let Ok(outputs) = serde_json::from_slice::<Vec<RawOutput>>(&payload) else {
-        return Vec::new();
-    };
-    outputs
-        .into_iter()
-        .map(|o| (o.name, o.rect.width as f32))
-        .collect()
+/// Logical widths of enabled Sway outputs. An empty list means all
+/// outputs are disabled, while None allows a generic Wayland fallback.
+pub fn query_output_widths() -> Option<Vec<(String, f32)>> {
+    let mut conn = SwayConn::connect().ok()?;
+    conn.send(MSG_GET_OUTPUTS, b"").ok()?;
+    let (_, payload) = conn.read_message().ok()?;
+    let outputs: Vec<RawOutput> = serde_json::from_slice(&payload).ok()?;
+    Some(
+        outputs
+            .into_iter()
+            .filter(|o| o.active)
+            .map(|o| (o.name, o.rect.width as f32))
+            .collect(),
+    )
 }
 
 #[derive(Default)]

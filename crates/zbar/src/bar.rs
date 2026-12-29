@@ -11,12 +11,42 @@ use zbar::modules::network::NetworkModule;
 // Clock lives inside the QuickSettings cluster; no standalone clock module.
 use zbar::modules::quicksettings::QuickSettingsModule;
 use zbar::modules::settings::SettingsModule;
-pub use zbar::modules::tray::TrayModule;
+use zbar::modules::tray::TrayModule;
 use zbar::modules::volume::VolumeModule;
-pub use zbar::modules::window_title::WindowTitleModule;
-use zbar::modules::workspaces::WorkspacesModule;
+use zbar::modules::window_title::WindowTitleModule;
+use zbar::modules::workspaces::{WorkspaceFeed, WorkspacesModule};
 use zbar::theme;
 use ztheme::Theme;
+
+/// These modules own long-lived connections, subscriptions and polling
+/// tasks. Their lifetime is the application, even with no attached outputs.
+pub struct SharedModules {
+    workspaces: Entity<WorkspaceFeed>,
+    window_title: Entity<WindowTitleModule>,
+    tray: Entity<TrayModule>,
+    volume: Entity<VolumeModule>,
+    pub brightness: Entity<BrightnessModule>,
+    battery: Entity<BatteryModule>,
+    cpu_mem: Entity<CpuMemModule>,
+}
+
+impl SharedModules {
+    pub fn new(
+        backend: Option<Arc<dyn WorkspaceBackend>>,
+        primary: DisplayId,
+        cx: &mut App,
+    ) -> Self {
+        Self {
+            workspaces: cx.new(|cx| WorkspaceFeed::new(backend, cx)),
+            window_title: cx.new(WindowTitleModule::new),
+            tray: cx.new(|cx| TrayModule::new(Some(primary), cx)),
+            volume: cx.new(VolumeModule::new),
+            brightness: cx.new(BrightnessModule::new),
+            battery: cx.new(BatteryModule::new),
+            cpu_mem: cx.new(CpuMemModule::new),
+        }
+    }
+}
 
 pub struct Bar {
     display_id: Option<DisplayId>,
@@ -33,18 +63,21 @@ pub struct Bar {
 }
 
 impl Bar {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        backend: Option<Arc<dyn WorkspaceBackend>>,
+        shared: &SharedModules,
         display_id: Option<DisplayId>,
         output_name: Option<String>,
-        tray: Entity<TrayModule>,
-        window_title: Entity<WindowTitleModule>,
-        volume: Entity<VolumeModule>,
-        brightness: Entity<BrightnessModule>,
-        battery: Entity<BatteryModule>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let SharedModules {
+            workspaces,
+            window_title,
+            tray,
+            volume,
+            brightness,
+            battery,
+            cpu_mem,
+        } = shared;
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
         let network = cx.new(|cx| NetworkModule::new(display_id, cx));
         let quicksettings = cx.new(|cx| {
@@ -59,19 +92,14 @@ impl Bar {
         });
         Bar {
             display_id,
-            workspaces: cx.new(|cx| WorkspacesModule::new(backend, output_name, cx)),
-            // WindowTitleModule subscribes to a compositor IPC stream (sway
-            // socket or `niri msg` subprocess) — one per process is plenty.
-            window_title,
-            // TrayModule holds a DBus SNI host — only one can run per process,
-            // so the same Entity is shared across all bars. GPUI renders it
-            // correctly in every window, and `cx.notify()` re-renders them all.
-            tray,
+            workspaces: cx.new(|cx| WorkspacesModule::new(workspaces.clone(), output_name, cx)),
+            window_title: window_title.clone(),
+            tray: tray.clone(),
             network,
-            volume,
-            brightness,
-            battery,
-            cpu_mem: cx.new(CpuMemModule::new),
+            volume: volume.clone(),
+            brightness: brightness.clone(),
+            battery: battery.clone(),
+            cpu_mem: cpu_mem.clone(),
             settings: cx.new(|cx| SettingsModule::new(display_id, cx)),
             quicksettings,
         }

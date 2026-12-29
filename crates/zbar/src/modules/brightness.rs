@@ -155,6 +155,20 @@ impl BrightnessModule {
         self.percents.values().next().copied()
     }
 
+    /// A reconnected monitor keeps its DRM connector and DDC worker, but
+    /// gets a new Wayland object ID.
+    pub fn bind_display(&mut self, name: &str, id: DisplayId, cx: &mut Context<Self>) {
+        let Source::Ddci2c { displays } = &mut self.source else {
+            return;
+        };
+        if let Some(d) = displays.iter_mut().find(|d| d.connector == name) {
+            if d.display_id != Some(id) {
+                d.display_id = Some(id);
+                cx.notify();
+            }
+        }
+    }
+
     /// Read brightness for a specific GPUI `DisplayId` (DDC/CI only).
     pub fn percent_for(&self, display_id: DisplayId) -> Option<u32> {
         let Source::Ddci2c { displays } = &self.source else {

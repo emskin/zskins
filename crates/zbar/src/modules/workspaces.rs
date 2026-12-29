@@ -1,34 +1,25 @@
 use crate::backend::{WorkspaceBackend, WorkspaceEvent, WorkspaceId, WorkspaceState};
 use crate::theme;
 use gpui::{
-    div, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Render, Styled, Window,
+    div, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, Styled, Window,
 };
 use std::sync::Arc;
 use ztheme::Theme;
 
-pub struct WorkspacesModule {
+/// Keep the compositor subscription alive across window destruction and
+/// output reattachment. Each bar renders a filtered view of this snapshot.
+pub struct WorkspaceFeed {
     state: WorkspaceState,
     backend: Option<Arc<dyn WorkspaceBackend>>,
-    /// Output name this module renders for (e.g. "DP-1"). `None` means the
-    /// module doesn't know its output and renders all workspaces.
-    output_name: Option<String>,
 }
 
-impl WorkspacesModule {
-    pub fn new(
-        backend: Option<Arc<dyn WorkspaceBackend>>,
-        output_name: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.observe_global::<ztheme::Theme>(|_, cx| cx.notify())
-            .detach();
-
+impl WorkspaceFeed {
+    pub fn new(backend: Option<Arc<dyn WorkspaceBackend>>, cx: &mut Context<Self>) -> Self {
         let Some(backend) = backend else {
-            return WorkspacesModule {
+            return Self {
                 state: WorkspaceState::default(),
                 backend: None,
-                output_name,
             };
         };
 
@@ -53,10 +44,9 @@ impl WorkspacesModule {
         })
         .detach();
 
-        WorkspacesModule {
+        Self {
             state: WorkspaceState::default(),
             backend: Some(backend),
-            output_name,
         }
     }
 
@@ -73,13 +63,30 @@ impl WorkspacesModule {
         }
     }
 
-    fn activate_optimistic(&mut self, target: &WorkspaceId) {
+    fn activate_optimistic(&mut self, target: &WorkspaceId, output: Option<&str>) {
         for ws in &mut self.state.workspaces {
-            if self.output_name.is_none() || ws.output.as_deref() == self.output_name.as_deref() {
+            if output.is_none() || ws.output.as_deref() == output {
                 ws.active = ws.id == *target;
             }
         }
         self.state.active = Some(target.clone());
+    }
+}
+
+pub struct WorkspacesModule {
+    feed: Entity<WorkspaceFeed>,
+    output_name: Option<String>,
+}
+
+impl WorkspacesModule {
+    pub fn new(
+        feed: Entity<WorkspaceFeed>,
+        output_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+        cx.observe(&feed, |_, _, cx| cx.notify()).detach();
+        Self { feed, output_name }
     }
 }
 
@@ -88,7 +95,8 @@ impl Render for WorkspacesModule {
         let mut row = div().flex().items_center().gap_1();
         let my_output = self.output_name.as_deref();
         let t = *cx.global::<Theme>();
-        for ws in &self.state.workspaces {
+        let feed = self.feed.read(cx);
+        for ws in &feed.state.workspaces {
             // Filter to workspaces on this bar's output when known; fall back
             // to showing every workspace if either side is unknown.
             if let (Some(my), Some(ws_out)) = (my_output, ws.output.as_deref()) {
@@ -130,9 +138,9 @@ impl Render for WorkspacesModule {
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .child(ws.name.clone());
-            if let Some(backend) = self.backend.as_ref() {
+            if let Some(backend) = feed.backend.as_ref() {
                 let backend = backend.clone();
-                let entity = cx.entity().clone();
+                let entity = self.feed.clone();
                 pill = pill.on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w, cx| {
                     tracing::debug!(
                         "workspace click: name={} output={:?}",
@@ -140,7 +148,7 @@ impl Render for WorkspacesModule {
                         output_for_click
                     );
                     entity.update(cx, |m, cx| {
-                        m.activate_optimistic(&id);
+                        m.activate_optimistic(&id, output_for_click.as_deref());
                         cx.notify();
                     });
                     backend.activate(&id, output_for_click.as_deref());

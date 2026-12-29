@@ -5,9 +5,11 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
+use std::time::Duration;
+use zbar::outputs::BarWindows;
 use zbar::theme::BAR_HEIGHT;
 
-use crate::bar::Bar;
+use crate::bar::{Bar, SharedModules};
 
 fn main() {
     // Must be set before any threads spawn.
@@ -17,119 +19,88 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    // Sway can close every layer surface while the screens are asleep.
+    application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            // Theme global must be installed before any module renders, otherwise
+            // the first `cx.global::<Theme>()` call panics with "no global of type
+            // Theme". Loading is fire-and-forget — failure paths inside `load`
+            // fall back to mocha and log via tracing.
+            cx.set_global::<ztheme::Theme>(ztheme::load());
+            spawn_theme_watcher(cx);
+
+            cx.bind_keys(zbar::modules::network_popup::key_bindings());
+            cx.bind_keys(zbar::modules::tray_menu::key_bindings());
+            cx.bind_keys(zbar::modules::settings::key_bindings());
+            cx.bind_keys(zbar::modules::quicksettings::key_bindings());
+            watch_outputs(cx);
+        });
+}
+
+fn watch_outputs(cx: &mut App) {
     let backend = zbar::backend::detect::detect_backend();
+    cx.set_global(BarWindows::default());
+    cx.on_window_closed(|cx, window| {
+        if let Some(id) = cx.global_mut::<BarWindows>().closed(window) {
+            tracing::info!("zbar closed on {id:?}, waiting for output reconnection");
+            cx.defer(zbar::popup_catcher::dismiss_all);
+        }
+    })
+    .detach();
 
-    // Prefer sway IPC (logical width, matches compositor scaling) when available,
-    // otherwise fall back to a generic Wayland wl_output probe so we still get
-    // names + widths on niri/hyprland/cosmic.
-    let sway_widths = zbar::backend::sway::query_output_widths();
-    let sway_widths = if sway_widths.is_empty() {
-        zbar::backend::ext_workspace::query_wayland_outputs()
-    } else {
-        sway_widths
-    };
-
-    application().run(move |cx: &mut App| {
-        // Theme global must be installed before any module renders, otherwise
-        // the first `cx.global::<Theme>()` call panics with "no global of type
-        // Theme". Loading is fire-and-forget — failure paths inside `load`
-        // fall back to mocha and log via tracing.
-        cx.set_global::<ztheme::Theme>(ztheme::load());
-        spawn_theme_watcher(cx);
-
-        cx.bind_keys(zbar::modules::network_popup::key_bindings());
-        cx.bind_keys(zbar::modules::tray_menu::key_bindings());
-        cx.bind_keys(zbar::modules::settings::key_bindings());
-        cx.bind_keys(zbar::modules::quicksettings::key_bindings());
-        let backend = backend.clone();
-        let sway_widths = sway_widths.clone();
-        // Wayland output events arrive asynchronously after bind; wait briefly so
-        // cx.displays() can return every monitor instead of racing the roundtrip.
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(100))
-                .await;
-            cx.update(|cx| {
-                let displays = cx.displays();
-                if displays.is_empty() {
-                    tracing::warn!(
-                        "no displays reported; opening a single bar without output targeting"
-                    );
-                    let tray = cx.new(|cx| bar::TrayModule::new(None, cx));
-                    let window_title = cx.new(bar::WindowTitleModule::new);
-                    let volume = cx.new(zbar::modules::volume::VolumeModule::new);
-                    let brightness = cx.new(zbar::modules::brightness::BrightnessModule::new);
-                    let battery = cx.new(zbar::modules::battery::BatteryModule::new);
-                    open_bar(
-                        cx,
-                        backend.clone(),
-                        None,
-                        None,
-                        px(1920.),
-                        tray,
-                        window_title,
-                        volume,
-                        brightness,
-                        battery,
-                    );
-                } else {
-                    tracing::info!("opening zbar on {} output(s)", displays.len());
-                    // Create shared state that should NOT be duplicated per
-                    // bar. TrayModule owns a DBus SNI host — one per process.
-                    // The primary display is passed so popups have a home
-                    // until a click-site-aware implementation lands.
-                    let primary_display = displays.first().map(|d| d.id());
-                    let tray = cx.new(|cx| bar::TrayModule::new(primary_display, cx));
-                    let window_title = cx.new(bar::WindowTitleModule::new);
-                    // Single instance of resource-owning modules. Volume
-                    // spawns a long-lived `pactl subscribe` child; per-bar
-                    // instantiation would multiply that and leak zombies.
-                    // Brightness/Battery just poll /sys, but sharing keeps
-                    // the architecture uniform.
-                    let volume = cx.new(zbar::modules::volume::VolumeModule::new);
-                    let brightness = cx.new(zbar::modules::brightness::BrightnessModule::new);
-                    let battery = cx.new(zbar::modules::battery::BatteryModule::new);
-                    // Cross-connection match: GPUI's `display.uuid()` is
-                    // `Uuid::v5(NAMESPACE_DNS, name)`, so we invert by hashing
-                    // each known output name and building a UUID->name map.
-                    let uuid_to_name: std::collections::HashMap<uuid::Uuid, String> = sway_widths
-                        .iter()
-                        .map(|(n, _)| (zbar::backend::output_name_uuid(n), n.clone()))
-                        .collect();
-                    let name_to_width: std::collections::HashMap<String, f32> =
-                        sway_widths.iter().cloned().collect();
-                    for display in displays.iter() {
-                        let id = display.id();
-                        let output_name = display
-                            .uuid()
-                            .ok()
-                            .and_then(|u| uuid_to_name.get(&u).cloned());
-                        let width = output_name
-                            .as_deref()
-                            .and_then(|n| name_to_width.get(n).copied())
-                            .map(px)
-                            .unwrap_or(display.bounds().size.width);
-                        tracing::info!(
-                            "  -> display id={id:?} width={width:?} output={output_name:?}"
-                        );
-                        open_bar(
-                            cx,
-                            backend.clone(),
-                            Some(id),
-                            output_name,
-                            width,
-                            tray.clone(),
-                            window_title.clone(),
-                            volume.clone(),
-                            brightness.clone(),
-                            battery.clone(),
-                        );
-                    }
-                }
+    cx.spawn(async move |cx| {
+        let mut shared = None;
+        // GPUI has no output-added callback. Check its in-memory list
+        // only, and query compositor metadata only for new outputs.
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        loop {
+            let pending = cx.update(|cx| {
+                let bars = cx.global::<BarWindows>();
+                cx.displays()
+                    .into_iter()
+                    .filter(|d| bars.needs_bar(d.id()))
+                    .map(|d| (d.id(), d.uuid().ok(), d.bounds().size.width))
+                    .collect::<Vec<_>>()
             });
-        })
-        .detach();
-    });
+            if !pending.is_empty() {
+                let (sway, outputs) = cx
+                    .background_executor()
+                    .spawn(async {
+                        match zbar::backend::sway::query_output_widths() {
+                            Some(outputs) => (true, outputs),
+                            None => (false, zbar::backend::ext_workspace::query_wayland_outputs()),
+                        }
+                    })
+                    .await;
+                cx.update(|cx| {
+                    for (id, uuid, fallback) in pending {
+                        let output = outputs
+                            .iter()
+                            .find(|(name, _)| Some(zbar::backend::output_name_uuid(name)) == uuid);
+                        if sway && uuid.is_some() && output.is_none() {
+                            cx.global_mut::<BarWindows>().retired(id);
+                            continue;
+                        }
+                        let shared = shared
+                            .get_or_insert_with(|| SharedModules::new(backend.clone(), id, cx));
+                        let name = output.map(|(name, _)| name.clone());
+                        let width = output
+                            .filter(|(_, w)| *w > 0.)
+                            .map(|(_, w)| px(*w))
+                            .unwrap_or(fallback);
+                        open_bar(cx, shared, id, name, width);
+                    }
+                });
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+        }
+    })
+    .detach();
 }
 
 /// Wire `ztheme::watch` into GPUI's main loop. The watcher fires from a
@@ -173,19 +144,14 @@ fn spawn_theme_watcher(cx: &mut App) {
     .detach();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn open_bar(
     cx: &mut App,
-    backend: Option<std::sync::Arc<dyn zbar::backend::WorkspaceBackend>>,
-    display_id: Option<gpui::DisplayId>,
+    shared: &SharedModules,
+    display_id: gpui::DisplayId,
     output_name: Option<String>,
     width: gpui::Pixels,
-    tray: gpui::Entity<bar::TrayModule>,
-    window_title: gpui::Entity<bar::WindowTitleModule>,
-    volume: gpui::Entity<zbar::modules::volume::VolumeModule>,
-    brightness: gpui::Entity<zbar::modules::brightness::BrightnessModule>,
-    battery: gpui::Entity<zbar::modules::battery::BatteryModule>,
 ) {
+    tracing::info!("opening zbar on {display_id:?} width={width:?} output={output_name:?}");
     // Use the display's reported width so wgpu gets a valid initial surface.
     // Anchor::LEFT|RIGHT will still let the compositor adjust if needed.
     let result = cx.open_window(
@@ -195,7 +161,7 @@ fn open_bar(
                 origin: point(px(0.), px(0.)),
                 size: Size::new(width, BAR_HEIGHT),
             })),
-            display_id,
+            display_id: Some(display_id),
             app_id: Some("zbar".to_string()),
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
@@ -208,23 +174,46 @@ fn open_bar(
             }),
             ..Default::default()
         },
-        |_, cx| {
-            cx.new(|cx| {
-                Bar::new(
-                    backend,
-                    display_id,
-                    output_name,
-                    tray,
-                    window_title,
-                    volume,
-                    brightness,
-                    battery,
-                    cx,
-                )
-            })
+        |window, cx| {
+            let brightness = shared.brightness.clone();
+            let name = output_name.clone();
+            verify_output(window, display_id, 4, move |cx| {
+                if let Some(name) = name {
+                    brightness.update(cx, |m, cx| m.bind_display(&name, display_id, cx));
+                }
+            });
+            cx.new(|cx| Bar::new(shared, Some(display_id), output_name, cx))
         },
     );
-    if let Err(e) = result {
-        tracing::warn!("failed to open zbar window on display {display_id:?}: {e:#}");
+    match result {
+        Ok(handle) => cx
+            .global_mut::<BarWindows>()
+            .opened(display_id, gpui::AnyWindowHandle::from(handle).window_id()),
+        Err(e) => tracing::warn!("failed to open zbar window on display {display_id:?}: {e:#}"),
     }
+}
+
+/// A quick disconnect can leave a stale wl_output in GPUI before we even
+/// open a bar. Sway may send that layer to a different output. Wait for
+/// wl_surface.enter before accepting the mapping and binding the OSD.
+fn verify_output(
+    window: &gpui::Window,
+    expected: gpui::DisplayId,
+    retries: u8,
+    on_match: impl FnOnce(&mut App) + 'static,
+) {
+    window.on_next_frame(move |window, cx| {
+        // GPUI normally refreshes its cached display ID on resize only.
+        window.bounds_changed(cx);
+        match window.display(cx) {
+            // Some compositors defer enter until the surface is visible.
+            // Never force continuous redraws if no enter is delivered.
+            None if retries > 0 => verify_output(window, expected, retries - 1, on_match),
+            Some(d) if d.id() != expected => {
+                tracing::info!("discarding stale {expected:?} mapped on {:?}", d.id());
+                window.remove_window();
+            }
+            _ => on_match(cx),
+        }
+    });
 }
