@@ -1,64 +1,87 @@
-//! Click-outside dismissal helper for layer-shell popups.
-//!
-//! For each available display, [`open_catchers`] opens a transparent full-screen
-//! layer-shell surface on [`Layer::Top`] that fires the supplied callback when
-//! clicked. Place the popup itself on [`Layer::Overlay`] so its body absorbs
-//! clicks before they reach a catcher. The catcher honors other surfaces'
-//! exclusive zones (`exclusive_zone: None`), so the bar's reserved strip is
-//! *not* covered — right-clicks on bar tray icons can still reach the bar to
-//! switch from one popup to another.
-//!
-//! A process-wide [`PopupRegistry`] global lets popup modules dismiss one
-//! another: each module registers a close-channel sender on construction, and
-//! whatever module is about to open a new popup calls [`dismiss_others`]
-//! first.
+//! Only one popup can own the transparent click surfaces at a time.
+//! Keep the handles together so Escape, item selection, an outside click
+//! and compositor-initiated closure all release exactly the same windows.
 
+use crate::outputs::BarWindows;
 use gpui::{
-    div, layer_shell::*, prelude::*, App, AppContext, Bounds, Context, Global, MouseButton, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, layer_shell::*, prelude::*, AnyWindowHandle, App, Bounds, Context, Entity, EntityId,
+    Global, MouseButton, Window, WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind,
+    WindowOptions,
 };
-use std::sync::Arc;
 
-/// Callback fired when the catcher is clicked. Cloned once per display.
-pub type DismissFn = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync + 'static>;
-
-pub struct PopupCatcher {
-    on_dismiss: DismissFn,
+#[derive(Default)]
+struct PopupState {
+    active: Option<Popup>,
 }
 
-impl PopupCatcher {
-    pub fn new(on_dismiss: DismissFn) -> Self {
-        Self { on_dismiss }
+impl PopupState {
+    fn take_closed(&mut self, id: WindowId) -> Option<Popup> {
+        if self.active.as_ref()?.window.window_id() != id {
+            return None;
+        }
+        self.active.take()
     }
 }
 
-impl Render for PopupCatcher {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let f = self.on_dismiss.clone();
-        div()
-            .size_full()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                f(window, cx);
-            })
+impl Global for PopupState {}
+
+struct Popup {
+    owner: EntityId,
+    window: AnyWindowHandle,
+    catchers: Vec<AnyWindowHandle>,
+}
+
+pub fn init(cx: &mut App) {
+    cx.set_global(PopupState::default());
+    cx.on_window_closed(|cx, id| {
+        if let Some(popup) = cx.global_mut::<PopupState>().take_closed(id) {
+            popup.close(cx);
+        }
+    })
+    .detach();
+}
+
+fn current(cx: &App) -> Option<&Popup> {
+    cx.global::<PopupState>().active.as_ref()
+}
+
+pub fn is_open<T: 'static>(cx: &Context<T>) -> bool {
+    current(cx).is_some_and(|popup| popup.owner == cx.entity_id())
+}
+
+/// A hover-leave event from an old popup must not close its replacement.
+pub fn dismiss_owned<T: 'static>(cx: &mut Context<T>) -> bool {
+    let owned = is_open(cx);
+    if owned {
+        dismiss(cx);
+    }
+    owned
+}
+
+pub fn dismiss(cx: &mut App) {
+    if let Some(popup) = cx.global_mut::<PopupState>().active.take() {
+        popup.close(cx);
     }
 }
 
-/// Open one catcher per display. The catcher's `on_mouse_down` invokes the
-/// shared `on_dismiss` callback. `namespace` is used both as the layer-shell
-/// surface namespace and as the GTK-style app id (helps debugging via
-/// `swaymsg -t get_tree`).
-pub fn open_catchers(
-    cx: &mut App,
-    namespace: &str,
-    on_dismiss: DismissFn,
-) -> Vec<WindowHandle<PopupCatcher>> {
-    let mut handles = Vec::new();
-    let displays: Vec<_> = cx
-        .global::<crate::outputs::BarWindows>()
-        .live_displays()
-        .collect();
+impl Popup {
+    fn close(self, cx: &mut App) {
+        cx.notify(self.owner);
+        // The triggering window may still be borrowed. Defer only the old
+        // handles, never a lookup that might close a replacement popup.
+        cx.defer(move |cx| {
+            for handle in std::iter::once(self.window).chain(self.catchers) {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    }
+}
+
+fn open_catchers(cx: &mut App, namespace: &str) -> Vec<AnyWindowHandle> {
+    let displays: Vec<_> = cx.global::<BarWindows>().live_displays().collect();
+    let mut catchers = Vec::new();
     for id in displays {
-        let opts = WindowOptions {
+        let options = WindowOptions {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds::maximized(Some(id), cx))),
             display_id: Some(id),
@@ -68,139 +91,87 @@ pub fn open_catchers(
                 namespace: namespace.to_string(),
                 layer: Layer::Top,
                 anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                margin: None,
-                keyboard_interactivity: KeyboardInteractivity::None,
-                // Honor other surfaces' exclusive zones (e.g. the bar) so
-                // right-clicks on tray icons still reach the bar.
+                // Leave the bar's exclusive zone clickable for switching menus.
                 exclusive_zone: None,
+                keyboard_interactivity: KeyboardInteractivity::None,
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let cb = on_dismiss.clone();
-        match cx.open_window(opts, move |_, cx| cx.new(|_| PopupCatcher::new(cb))) {
-            Ok(h) => handles.push(h),
-            Err(e) => tracing::warn!("popup_catcher: failed on {id:?}: {e}"),
+        match cx.open_window(options, |_, cx| cx.new(|_| PopupCatcher)) {
+            Ok(handle) => catchers.push(AnyWindowHandle::from(handle)),
+            Err(e) => tracing::warn!("failed to open {namespace} on {id:?}: {e}"),
         }
     }
-    handles
+
+    catchers
 }
 
-/// Close every catcher window in `handles`.
-pub fn close_catchers(cx: &mut App, handles: Vec<WindowHandle<PopupCatcher>>) {
-    for h in handles {
-        let _ = h.update(cx, |_, window, _| window.remove_window());
-    }
-}
-
-/// [`open_catchers`] shorthand: synthesizes the dismissal callback from a
-/// unit-channel sender. The catcher fires `try_send(())` on click and then
-/// removes its own window; the receiving module handles the rest.
-pub fn open_catchers_for(
-    cx: &mut App,
+pub fn open<T: 'static, V: Render + 'static>(
+    cx: &mut Context<T>,
     namespace: &str,
-    close_tx: async_channel::Sender<()>,
-) -> Vec<WindowHandle<PopupCatcher>> {
-    let on_dismiss: DismissFn = Arc::new(move |window, _| {
-        let _ = close_tx.try_send(());
-        window.remove_window();
-    });
-    open_catchers(cx, namespace, on_dismiss)
-}
-
-// ---------------------------------------------------------------------------
-// Cross-module dismissal registry
-// ---------------------------------------------------------------------------
-
-/// Token returned by [`register`]. Used to skip the caller's own sender when
-/// dismissing other popups, so a module doesn't churn itself.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PopupKind(usize);
-
-/// Process-wide registry of "please close yourself" senders, one per popup
-/// module. Stored as a [`Global`] so modules in different files can find
-/// each other without circular imports.
-#[derive(Default)]
-pub struct PopupRegistry {
-    entries: Vec<(PopupKind, async_channel::Sender<()>)>,
-    next_id: usize,
-}
-
-impl Global for PopupRegistry {}
-
-/// Ensure a [`PopupRegistry`] global exists and register `sender` on it.
-pub fn register(cx: &mut App, sender: async_channel::Sender<()>) -> PopupKind {
-    if !cx.has_global::<PopupRegistry>() {
-        cx.set_global(PopupRegistry::default());
-    }
-    cx.update_global::<PopupRegistry, _>(|reg, _| {
-        let kind = PopupKind(reg.next_id);
-        reg.next_id += 1;
-        reg.entries.push((kind, sender));
-        kind
-    })
-}
-
-/// Fire every registered close signal except the one owned by `self_kind`.
-/// Modules call this immediately before opening their own popup so any
-/// other open popup gets dismissed first.
-pub fn dismiss_others(cx: &mut App, self_kind: PopupKind) {
-    if !cx.has_global::<PopupRegistry>() {
-        return;
-    }
-    cx.update_global::<PopupRegistry, _>(|reg, _| {
-        for (kind, tx) in &reg.entries {
-            if *kind != self_kind {
-                let _ = tx.try_send(());
+    options: WindowOptions,
+    build: impl FnOnce(&mut App) -> Entity<V>,
+) {
+    dismiss(cx);
+    let catchers = open_catchers(cx, namespace);
+    match cx.open_window(options, |_, cx| build(cx)) {
+        Ok(handle) => {
+            let popup = Popup {
+                owner: cx.entity_id(),
+                window: handle.into(),
+                catchers,
+            };
+            cx.global_mut::<PopupState>().active = Some(popup);
+            cx.notify();
+        }
+        Err(e) => {
+            tracing::warn!("failed to open popup for {namespace}: {e}");
+            for handle in catchers {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         }
-    });
-}
-
-/// On output loss the popup owner may already have gone away. Remove
-/// any remaining transparent input surfaces on the other monitors too.
-pub fn dismiss_all(cx: &mut App) {
-    if let Some(reg) = cx.try_global::<PopupRegistry>() {
-        for (_, tx) in &reg.entries {
-            let _ = tx.try_send(());
-        }
     }
-    let catchers = cx
-        .windows()
-        .iter()
-        .filter_map(|h| h.downcast::<PopupCatcher>())
-        .collect();
-    close_catchers(cx, catchers);
 }
 
-/// Convenience for popup modules: register a unit-channel with the hub and
-/// spawn a relay task that invokes `on_close` against the owning entity on
-/// every signal. Returns the [`PopupKind`] token (for `dismiss_others`) plus
-/// the sender (handy for plumbing the same channel into catchers or other
-/// close paths). The spawned task ends when the entity is dropped.
-pub fn register_entity<E, F>(
-    cx: &mut Context<E>,
-    mut on_close: F,
-) -> (PopupKind, async_channel::Sender<()>)
-where
-    E: 'static,
-    F: FnMut(&mut E, &mut Context<E>) + 'static,
-{
-    let (tx, rx) = async_channel::bounded::<()>(4);
-    cx.spawn(async move |this, cx| {
-        while rx.recv().await.is_ok() {
-            if this.update(cx, |m, cx| on_close(m, cx)).is_err() {
-                break;
-            }
-        }
-    })
-    .detach();
-    let kind = register(cx, tx.clone());
-    cx.on_release(move |_, cx| {
-        cx.global_mut::<PopupRegistry>()
-            .entries
-            .retain(|(k, _)| *k != kind);
-    })
-    .detach();
-    (kind, tx)
+struct PopupCatcher;
+
+impl Render for PopupCatcher {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                let id = window.window_handle().window_id();
+                if current(cx).is_some_and(|p| p.catchers.iter().any(|h| h.window_id() == id)) {
+                    dismiss(cx);
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle(id: u64) -> AnyWindowHandle {
+        gpui::WindowHandle::<PopupCatcher>::new(id.into()).into()
+    }
+
+    #[test]
+    fn closing_popup_releases_both_catchers_exactly_once() {
+        let mut state = PopupState {
+            active: Some(Popup {
+                owner: 1.into(),
+                window: handle(10),
+                catchers: vec![handle(11), handle(12)],
+            }),
+        };
+        // An older popup or an individual catcher can close first.
+        assert!(state.take_closed(9.into()).is_none());
+        assert!(state.take_closed(11.into()).is_none());
+        let popup = state.take_closed(10.into()).unwrap();
+        assert_eq!(popup.catchers.len(), 2);
+        assert!(state.take_closed(10.into()).is_none());
+        assert!(state.active.is_none());
+    }
 }

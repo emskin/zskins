@@ -226,8 +226,6 @@ pub struct TrayMenuPopup {
     addr: String,
     menu_path: String,
     click_tx: async_channel::Sender<MenuClickReq>,
-    /// Notify tray module to clear popup state when we close.
-    close_tx: async_channel::Sender<super::tray::TrayMsg>,
     focus_handle: FocusHandle,
 }
 
@@ -243,7 +241,6 @@ impl TrayMenuPopup {
         addr: String,
         menu_path: String,
         click_tx: async_channel::Sender<MenuClickReq>,
-        close_tx: async_channel::Sender<super::tray::TrayMsg>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
@@ -253,7 +250,6 @@ impl TrayMenuPopup {
             addr,
             menu_path,
             click_tx,
-            close_tx,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -272,7 +268,6 @@ impl TrayMenuPopup {
             cx.notify();
             return;
         }
-        let _ = self.close_tx.try_send(super::tray::TrayMsg::CloseMenu);
         window.remove_window();
     }
 }
@@ -452,34 +447,15 @@ use gpui::{
     WindowKind, WindowOptions,
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_menu_popup(
-    cx: &mut App,
+    cx: &mut Context<super::tray::TrayModule>,
     items: Vec<MenuItem>,
     addr: String,
     menu_path: String,
     click_tx: async_channel::Sender<MenuClickReq>,
-    close_tx: async_channel::Sender<super::tray::TrayMsg>,
-    display_id: Option<DisplayId>,
+    display_id: DisplayId,
     click_x: f32,
-) -> Option<(
-    gpui::WindowHandle<TrayMenuPopup>,
-    Vec<gpui::WindowHandle<crate::popup_catcher::PopupCatcher>>,
-)> {
-    // Catchers talk in `TrayMsg::CloseMenu` directly via the tray's main
-    // message drain; `open_catchers` accepts an arbitrary dismissal
-    // closure for this kind of typed channel.
-    let dismiss_tx = close_tx.clone();
-    let on_dismiss: crate::popup_catcher::DismissFn = std::sync::Arc::new(move |window, _| {
-        let _ = dismiss_tx.try_send(super::tray::TrayMsg::CloseMenu);
-        window.remove_window();
-    });
-    let catchers = crate::popup_catcher::open_catchers(cx, "zbar-tray-catcher", on_dismiss);
-    if catchers.is_empty() {
-        tracing::warn!("tray: no displays available for menu catchers");
-        return None;
-    }
-
+) {
     // Height must accommodate the deepest submenu we could drill into (+1 for "Back" row).
     let visible_count = max_visible_level(&items).max(1) + 1;
     let height = (visible_count as f32) * 26.0 + 12.0;
@@ -495,7 +471,7 @@ pub(crate) fn open_menu_popup(
             origin: point(px(0.), px(0.)),
             size: Size::new(px(MENU_WIDTH), px(height)),
         })),
-        display_id,
+        display_id: Some(display_id),
         app_id: Some("zbar-tray-menu".to_string()),
         window_background: WindowBackgroundAppearance::Transparent,
         kind: WindowKind::LayerShell(LayerShellOptions {
@@ -510,19 +486,9 @@ pub(crate) fn open_menu_popup(
         ..Default::default()
     };
 
-    match cx.open_window(opts, |_, cx| {
-        cx.new(|cx| TrayMenuPopup::new(items, addr, menu_path, click_tx, close_tx, cx))
-    }) {
-        Ok(handle) => Some((handle, catchers)),
-        Err(e) => {
-            tracing::warn!("tray: failed to open menu popup: {e}");
-            // Clean up the orphaned catchers we already opened.
-            for catcher in catchers {
-                let _ = catcher.update(cx, |_, window, _| window.remove_window());
-            }
-            None
-        }
-    }
+    crate::popup_catcher::open(cx, "zbar-tray-catcher", opts, |cx| {
+        cx.new(|cx| TrayMenuPopup::new(items, addr, menu_path, click_tx, cx))
+    });
 }
 
 #[cfg(test)]

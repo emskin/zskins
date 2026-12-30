@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use std::time::Duration;
-use zbar::outputs::BarWindows;
+use zbar::outputs::{query_changes, BarWindows, OutputChange, PendingDisplay};
 use zbar::theme::BAR_HEIGHT;
 
 use crate::bar::{Bar, SharedModules};
@@ -22,7 +22,7 @@ fn main() {
     // Sway can close every layer surface while the screens are asleep.
     application()
         .with_quit_mode(gpui::QuitMode::Explicit)
-        .run(move |cx: &mut App| {
+        .run(|cx: &mut App| {
             // Theme global must be installed before any module renders, otherwise
             // the first `cx.global::<Theme>()` call panics with "no global of type
             // Theme". Loading is fire-and-forget — failure paths inside `load`
@@ -39,12 +39,12 @@ fn main() {
 }
 
 fn watch_outputs(cx: &mut App) {
-    let backend = zbar::backend::detect::detect_backend();
     cx.set_global(BarWindows::default());
+    zbar::popup_catcher::init(cx);
     cx.on_window_closed(|cx, window| {
         if let Some(id) = cx.global_mut::<BarWindows>().closed(window) {
             tracing::info!("zbar closed on {id:?}, waiting for output reconnection");
-            cx.defer(zbar::popup_catcher::dismiss_all);
+            zbar::popup_catcher::dismiss(cx);
         }
     })
     .detach();
@@ -62,36 +62,27 @@ fn watch_outputs(cx: &mut App) {
                 cx.displays()
                     .into_iter()
                     .filter(|d| bars.needs_bar(d.id()))
-                    .map(|d| (d.id(), d.uuid().ok(), d.bounds().size.width))
+                    .map(|d| PendingDisplay {
+                        id: d.id(),
+                        uuid: d.uuid().ok(),
+                        width: d.bounds().size.width,
+                    })
                     .collect::<Vec<_>>()
             });
             if !pending.is_empty() {
-                let (sway, outputs) = cx
+                let changes = cx
                     .background_executor()
-                    .spawn(async {
-                        match zbar::backend::sway::query_output_widths() {
-                            Some(outputs) => (true, outputs),
-                            None => (false, zbar::backend::ext_workspace::query_wayland_outputs()),
-                        }
-                    })
+                    .spawn(async move { query_changes(pending) })
                     .await;
                 cx.update(|cx| {
-                    for (id, uuid, fallback) in pending {
-                        let output = outputs
-                            .iter()
-                            .find(|(name, _)| Some(zbar::backend::output_name_uuid(name)) == uuid);
-                        if sway && uuid.is_some() && output.is_none() {
-                            cx.global_mut::<BarWindows>().retired(id);
-                            continue;
+                    for change in changes {
+                        match change {
+                            OutputChange::Gone(id) => cx.global_mut::<BarWindows>().retired(id),
+                            OutputChange::Open { id, name, width } => {
+                                let modules = shared.get_or_insert_with(|| SharedModules::new(cx));
+                                open_bar(cx, modules, id, name, width);
+                            }
                         }
-                        let shared = shared
-                            .get_or_insert_with(|| SharedModules::new(backend.clone(), id, cx));
-                        let name = output.map(|(name, _)| name.clone());
-                        let width = output
-                            .filter(|(_, w)| *w > 0.)
-                            .map(|(_, w)| px(*w))
-                            .unwrap_or(fallback);
-                        open_bar(cx, shared, id, name, width);
                     }
                 });
             }
@@ -124,7 +115,6 @@ fn spawn_theme_watcher(cx: &mut App) {
             return;
         }
     };
-    // Stash the handle inside the GPUI App so its lifetime matches the app.
     // Using a leaked Box keeps the handle alive without a struct field.
     Box::leak(Box::new(handle));
 
@@ -182,7 +172,7 @@ fn open_bar(
                     brightness.update(cx, |m, cx| m.bind_display(&name, display_id, cx));
                 }
             });
-            cx.new(|cx| Bar::new(shared, Some(display_id), output_name, cx))
+            cx.new(|cx| Bar::new(shared, display_id, output_name, cx))
         },
     );
     match result {

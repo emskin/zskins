@@ -149,6 +149,11 @@ struct RawOutput {
 /// outputs are disabled, while None allows a generic Wayland fallback.
 pub fn query_output_widths() -> Option<Vec<(String, f32)>> {
     let mut conn = SwayConn::connect().ok()?;
+    // Only the one-shot query is bounded. Subscription connections can
+    // legitimately stay idle for the entire lock interval.
+    let timeout = Some(std::time::Duration::from_secs(1));
+    conn.stream.set_read_timeout(timeout).ok()?;
+    conn.stream.set_write_timeout(timeout).ok()?;
     conn.send(MSG_GET_OUTPUTS, b"").ok()?;
     let (_, payload) = conn.read_message().ok()?;
     let outputs: Vec<RawOutput> = serde_json::from_slice(&payload).ok()?;

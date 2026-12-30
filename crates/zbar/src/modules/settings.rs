@@ -12,7 +12,7 @@ use crate::theme;
 use gpui::{
     actions, div, layer_shell::*, point, prelude::*, px, App, AppContext, Bounds, Context,
     DisplayId, FocusHandle, Focusable, KeyBinding, MouseButton, Size, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use ztheme::Theme;
 
@@ -23,46 +23,19 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 pub struct SettingsModule {
-    display_id: Option<DisplayId>,
-    open: Option<OpenPopup>,
-    close_tx: async_channel::Sender<()>,
-    popup_kind: crate::popup_catcher::PopupKind,
-}
-
-struct OpenPopup {
-    popup: WindowHandle<SettingsPopup>,
-    catchers: Vec<WindowHandle<crate::popup_catcher::PopupCatcher>>,
+    display_id: DisplayId,
 }
 
 impl SettingsModule {
-    pub fn new(display_id: Option<DisplayId>, cx: &mut Context<Self>) -> Self {
+    pub fn new(display_id: DisplayId, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
-
-        let (popup_kind, close_tx) =
-            crate::popup_catcher::register_entity(cx, |m, cx| m.close(cx));
-
-        Self {
-            display_id,
-            open: None,
-            close_tx,
-            popup_kind,
-        }
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if let Some(open) = self.open.take() {
-            let _ = open.popup.update(cx, |_, window, _| window.remove_window());
-            crate::popup_catcher::close_catchers(cx, open.catchers);
-            cx.notify();
-        }
+        Self { display_id }
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        if self.open.is_some() {
-            self.close(cx);
+        if crate::popup_catcher::dismiss_owned(cx) {
             return;
         }
-        crate::popup_catcher::dismiss_others(cx, self.popup_kind);
 
         let opts = WindowOptions {
             titlebar: None,
@@ -70,7 +43,7 @@ impl SettingsModule {
                 origin: point(px(0.), px(0.)),
                 size: Size::new(px(220.), px(120.)),
             })),
-            display_id: self.display_id,
+            display_id: Some(self.display_id),
             app_id: Some("zbar-settings".to_string()),
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
@@ -86,22 +59,9 @@ impl SettingsModule {
             ..Default::default()
         };
 
-        let catchers = crate::popup_catcher::open_catchers_for(
-            cx,
-            "zbar-settings-catcher",
-            self.close_tx.clone(),
-        );
-
-        match cx.open_window(opts, |_, cx| cx.new(SettingsPopup::new)) {
-            Ok(popup) => {
-                self.open = Some(OpenPopup { popup, catchers });
-                cx.notify();
-            }
-            Err(e) => {
-                tracing::warn!("settings: failed to open popup: {e}");
-                crate::popup_catcher::close_catchers(cx, catchers);
-            }
-        }
+        crate::popup_catcher::open(cx, "zbar-settings-catcher", opts, |cx| {
+            cx.new(SettingsPopup::new)
+        });
     }
 }
 

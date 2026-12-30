@@ -14,6 +14,11 @@ use wayland_protocols::ext::workspace::v1::client::{
     ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
 };
 
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
+
 use crate::backend::{
     EventSink, Workspace, WorkspaceBackend, WorkspaceEvent, WorkspaceId, WorkspaceState,
 };
@@ -97,6 +102,8 @@ struct AppState {
     workspaces: HashMap<u32, (ExtWorkspaceHandleV1, WsBuilder)>,
     /// group protocol_id → group membership state
     groups: HashMap<u32, GroupState>,
+    /// Registry global → proxy. Registry IDs and protocol IDs are distinct.
+    bound_outputs: HashMap<u32, wl_output::WlOutput>,
     /// wl_output protocol_id → name (from wl_output.name event).
     outputs: HashMap<u32, String>,
     shared: Arc<Shared>,
@@ -180,13 +187,37 @@ impl Shared {
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for AppState {
     fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_output" => {
+                let output = registry.bind(name, version.min(4), qh, name);
+                state.bound_outputs.insert(name, output);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                let Some(output) = state.bound_outputs.remove(&name) else {
+                    return;
+                };
+                let pid = output.id().protocol_id();
+                state.outputs.remove(&pid);
+                for group in state.groups.values_mut() {
+                    group.outputs.remove(&pid);
+                }
+                if output.version() >= 3 {
+                    output.release();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -195,14 +226,22 @@ impl Dispatch<wl_output::WlOutput, u32> for AppState {
         state: &mut Self,
         output: &wl_output::WlOutput,
         event: wl_output::Event,
-        _data: &u32,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.bound_outputs.contains_key(global) {
+            return;
+        }
         if let wl_output::Event::Name { name } = event {
             let pid = output.id().protocol_id();
             tracing::debug!("wl_output {pid} name = {name}");
             state.outputs.insert(pid, name);
+            // A newly bound output's name can arrive after the workspace
+            // manager's Done. Publish the corrected per-output filter then.
+            if state.groups.values().any(|g| g.outputs.contains(&pid)) {
+                state.flush_state();
+            }
         }
     }
 }
@@ -386,108 +425,143 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ProbeState {
     }
 }
 
-/// Enumerate every wl_output advertised by the compositor and return
-/// `(name, logical_width)` pairs in registry order. Names come from the
-/// `wl_output.name` event (v4+); logical width is taken from the Mode event.
-///
-/// Bars use this to discover their output name before any workspace data
-/// arrives, which lets the ext-workspace filter work on the first render.
+/// Prefer the compositor's logical size. A physical mode width can place a
+/// portrait bar partially on the neighboring screen, producing two Enter events.
 pub fn query_wayland_outputs() -> Vec<(String, f32)> {
     let Ok(conn) = Connection::connect_to_env() else {
         return Vec::new();
     };
-    let Ok((globals, mut event_queue)) = registry_queue_init::<OutputProbeState>(&conn) else {
+    let Ok((globals, mut queue)) = registry_queue_init::<OutputProbeState>(&conn) else {
         return Vec::new();
     };
-    let qh = event_queue.handle();
-
+    let qh = queue.handle();
+    let manager = globals
+        .bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ())
+        .ok();
     let mut state = OutputProbeState::default();
-
     globals.contents().with_list(|list| {
-        for g in list {
-            if g.interface == "wl_output" {
-                let version = g.version.min(4);
-                let _output = globals
-                    .registry()
-                    .bind::<wl_output::WlOutput, _, OutputProbeState>(g.name, version, &qh, g.name);
-                state.entries.push(OutputProbeEntry::new(g.name));
+        for g in list.iter().filter(|g| g.interface == "wl_output") {
+            let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
+                g.name,
+                g.version.min(4),
+                &qh,
+                g.name,
+            );
+            if let Some(manager) = &manager {
+                manager.get_xdg_output(&output, &qh, g.name);
             }
+            state.entries.insert(g.name, OutputProbeEntry::default());
         }
     });
 
-    // Two roundtrips: one for binds, one for name/mode events to arrive.
-    for _ in 0..2 {
-        if conn.roundtrip().is_err() {
-            break;
-        }
-        let _ = event_queue.dispatch_pending(&mut state);
+    if queue.roundtrip(&mut state).is_err() {
+        return Vec::new();
     }
-
     state
         .entries
-        .into_iter()
-        .filter_map(|e| e.name.map(|n| (n, e.width)))
+        .into_values()
+        .filter_map(|entry| {
+            let width = entry.width();
+            entry.name.map(|name| (name, width))
+        })
         .collect()
 }
 
 #[derive(Default)]
 struct OutputProbeState {
-    entries: Vec<OutputProbeEntry>,
+    entries: HashMap<u32, OutputProbeEntry>,
 }
 
+#[derive(Default)]
 struct OutputProbeEntry {
-    registry_name: u32,
     name: Option<String>,
-    width: f32,
+    logical_width: Option<i32>,
+    mode: (i32, i32),
+    rotated: bool,
+    scale: i32,
 }
 
 impl OutputProbeEntry {
-    fn new(registry_name: u32) -> Self {
-        OutputProbeEntry {
-            registry_name,
-            name: None,
-            width: 0.0,
+    fn width(&self) -> f32 {
+        if let Some(width) = self.logical_width.filter(|w| *w > 0) {
+            return width as f32;
         }
+        let pixels = if self.rotated {
+            self.mode.1
+        } else {
+            self.mode.0
+        };
+        pixels as f32 / self.scale.max(1) as f32
     }
 }
 
+wayland_client::delegate_noop!(OutputProbeState: ignore ZxdgOutputManagerV1);
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for OutputProbeState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            state.entries.remove(&name);
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, u32> for OutputProbeState {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state.entries.get_mut(global) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalSize { width, .. } => entry.logical_width = Some(width),
+            zxdg_output_v1::Event::Name { name } => entry.name = Some(name),
+            _ => {}
+        }
     }
 }
 
 impl Dispatch<wl_output::WlOutput, u32> for OutputProbeState {
     fn event(
         state: &mut Self,
-        _output: &wl_output::WlOutput,
+        _: &wl_output::WlOutput,
         event: wl_output::Event,
-        data: &u32,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let registry_name = *data;
-        let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|e| e.registry_name == registry_name)
-        else {
+        use wl_output::Transform;
+        let Some(entry) = state.entries.get_mut(global) else {
             return;
         };
         match event {
             wl_output::Event::Name { name } => entry.name = Some(name),
             wl_output::Event::Mode {
                 width,
-                flags: WEnum::Value(v),
+                height,
+                flags: WEnum::Value(flags),
                 ..
-            } if v.contains(wl_output::Mode::Current) => {
-                entry.width = width as f32;
+            } if flags.contains(wl_output::Mode::Current) => entry.mode = (width, height),
+            wl_output::Event::Scale { factor } => entry.scale = factor,
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => {
+                entry.rotated = matches!(
+                    t,
+                    Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+                );
             }
             _ => {}
         }
@@ -585,7 +659,10 @@ impl WorkspaceBackend for ExtWorkspaceBackend {
     }
 }
 
-fn bind_all_outputs(globals: &GlobalList, qh: &QueueHandle<AppState>) -> Vec<wl_output::WlOutput> {
+fn bind_all_outputs(
+    globals: &GlobalList,
+    qh: &QueueHandle<AppState>,
+) -> HashMap<u32, wl_output::WlOutput> {
     globals.contents().with_list(|list| {
         list.iter()
             .filter(|g| g.interface == "wl_output")
@@ -593,11 +670,10 @@ fn bind_all_outputs(globals: &GlobalList, qh: &QueueHandle<AppState>) -> Vec<wl_
                 // wl_output v4 introduces the `name` event. Bind whatever
                 // version the compositor advertises, up to v4.
                 let version = g.version.min(4);
-                globals
-                    .registry()
-                    .bind::<wl_output::WlOutput, _, AppState>(g.name, version, qh, g.name)
+                let output = globals.registry().bind(g.name, version, qh, g.name);
+                (g.name, output)
             })
-            .collect::<Vec<_>>()
+            .collect()
     })
 }
 
@@ -606,12 +682,10 @@ fn run_session(shared: Arc<Shared>) -> Result<()> {
     let (globals, mut event_queue): (_, EventQueue<AppState>) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
 
+    let bound_outputs = bind_all_outputs(&globals, &qh);
     let manager: ExtWorkspaceManagerV1 = globals
         .bind(&qh, 1..=1, ())
         .map_err(ExtWorkspaceError::BindManager)?;
-
-    // Keep wl_output proxies alive so we continue to receive their name events.
-    let _outputs = bind_all_outputs(&globals, &qh);
 
     *shared.session.lock().unwrap() = Some(SessionHandles {
         manager,
@@ -621,11 +695,41 @@ fn run_session(shared: Arc<Shared>) -> Result<()> {
     let mut state = AppState {
         workspaces: HashMap::new(),
         groups: HashMap::new(),
+        bound_outputs,
         outputs: HashMap::new(),
         shared,
     };
 
     loop {
         event_queue.blocking_dispatch(&mut state)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutputProbeEntry;
+
+    #[test]
+    fn rotated_mode_uses_scaled_height_as_width() {
+        let mut entry = OutputProbeEntry {
+            mode: (3840, 2160),
+            scale: 2,
+            ..Default::default()
+        };
+        assert_eq!(entry.width(), 1920.);
+        entry.rotated = true;
+        assert_eq!(entry.width(), 1080.);
+    }
+
+    #[test]
+    fn xdg_logical_size_takes_precedence_for_fractional_scaling() {
+        let entry = OutputProbeEntry {
+            logical_width: Some(1440),
+            mode: (3840, 2160),
+            scale: 2,
+            rotated: true,
+            ..Default::default()
+        };
+        assert_eq!(entry.width(), 1440.);
     }
 }

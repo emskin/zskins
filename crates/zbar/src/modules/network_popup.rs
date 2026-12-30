@@ -1,16 +1,14 @@
 //! Layer-shell popup that shows per-interface network details sourced from
 //! netlink (see `crate::net_info`).
 
-use std::collections::HashMap;
+use super::network::NetworkFeed;
 
 use gpui::{
-    actions, div, prelude::*, px, App, Context, FocusHandle, Focusable, Hsla, KeyBinding,
+    actions, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, Hsla, KeyBinding,
     MouseButton, MouseMoveEvent, Window,
 };
 
-use crate::net_info::{
-    format_bytes, format_mac, format_rate_long, IfaceSnapshot, NetEvent, OperState,
-};
+use crate::net_info::{format_bytes, format_mac, format_rate_long, IfaceSnapshot, OperState};
 use crate::theme;
 use ztheme::Theme;
 
@@ -21,63 +19,21 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 pub struct NetworkPopup {
-    interfaces: Vec<IfaceSnapshot>,
-    rates: HashMap<u32, (f64, f64)>,
+    feed: Entity<NetworkFeed>,
     selected: Option<u32>,
     hovered: Option<u32>,
     focus_handle: FocusHandle,
 }
 
 impl NetworkPopup {
-    pub fn new(rx: async_channel::Receiver<NetEvent>, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
+    pub fn new(feed: Entity<NetworkFeed>, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
-        cx.spawn(async move |this, cx| {
-            while let Ok(evt) = rx.recv().await {
-                if this.update(cx, |m, cx| m.handle_event(evt, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+        cx.observe(&feed, |_, _, cx| cx.notify()).detach();
         Self {
-            interfaces: Vec::new(),
-            rates: HashMap::new(),
+            feed,
             selected: None,
             hovered: None,
-            focus_handle,
-        }
-    }
-
-    fn handle_event(&mut self, evt: NetEvent, cx: &mut Context<Self>) {
-        match evt {
-            NetEvent::Snapshot(list) => {
-                let pick_default = |l: &[IfaceSnapshot]| -> Option<u32> {
-                    l.iter()
-                        .find(|i| i.is_physical && i.operstate.is_up())
-                        .or_else(|| l.iter().find(|i| i.operstate.is_up()))
-                        .or_else(|| l.first())
-                        .map(|i| i.index)
-                };
-                if self.selected.is_none() {
-                    self.selected = pick_default(&list);
-                } else if let Some(sel) = self.selected {
-                    if !list.iter().any(|i| i.index == sel) {
-                        self.selected = pick_default(&list);
-                    }
-                }
-                if self.interfaces != list {
-                    self.interfaces = list;
-                    cx.notify();
-                }
-            }
-            NetEvent::Rates(r) => {
-                if self.rates != r {
-                    self.rates = r;
-                    cx.notify();
-                }
-            }
+            focus_handle: cx.focus_handle(),
         }
     }
 
@@ -85,9 +41,18 @@ impl NetworkPopup {
         window.remove_window();
     }
 
-    fn active_iface(&self) -> Option<&IfaceSnapshot> {
-        let idx = self.hovered.or(self.selected)?;
-        self.interfaces.iter().find(|i| i.index == idx)
+    fn sync_selection(&mut self, cx: &App) {
+        let interfaces = self.feed.read(cx).interfaces();
+        let exists = |index: &u32| interfaces.iter().any(|iface| iface.index == *index);
+        self.hovered = self.hovered.filter(exists);
+        self.selected = self.selected.filter(exists).or_else(|| {
+            interfaces
+                .iter()
+                .find(|i| i.is_physical && i.operstate.is_up())
+                .or_else(|| interfaces.iter().find(|i| i.operstate.is_up()))
+                .or_else(|| interfaces.first())
+                .map(|i| i.index)
+        });
     }
 }
 
@@ -100,6 +65,7 @@ impl Focusable for NetworkPopup {
 impl Render for NetworkPopup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
+        self.sync_selection(cx);
         let left = self.render_iface_list(cx);
         let right = self.render_details(cx);
 
@@ -133,7 +99,8 @@ impl NetworkPopup {
             .overflow_hidden();
 
         let entity = cx.entity().clone();
-        for iface in &self.interfaces {
+        let interfaces = self.feed.read(cx).interfaces();
+        for iface in interfaces {
             let idx = iface.index;
             let is_selected = self.selected == Some(idx);
             let is_hovered = self.hovered == Some(idx);
@@ -183,7 +150,7 @@ impl NetworkPopup {
             col = col.child(row);
         }
 
-        if self.interfaces.is_empty() {
+        if interfaces.is_empty() {
             col = col.child(
                 div()
                     .text_color(t.fg_dim)
@@ -196,7 +163,9 @@ impl NetworkPopup {
 
     fn render_details(&self, cx: &App) -> gpui::Div {
         let t = *cx.global::<Theme>();
-        let Some(iface) = self.active_iface() else {
+        let feed = self.feed.read(cx);
+        let active = self.hovered.or(self.selected);
+        let Some(iface) = feed.interfaces().iter().find(|i| Some(i.index) == active) else {
             return div()
                 .flex_1()
                 .flex()
@@ -211,7 +180,7 @@ impl NetworkPopup {
 
         let mac_text = iface.mac.map(format_mac).unwrap_or_else(|| "—".to_string());
 
-        let (rx_bps, tx_bps) = self.rates.get(&iface.index).copied().unwrap_or((0.0, 0.0));
+        let (rx_bps, tx_bps) = feed.rates_for(iface.index);
 
         let mut col = div().flex_1().flex().flex_col().gap_0p5().overflow_hidden();
 

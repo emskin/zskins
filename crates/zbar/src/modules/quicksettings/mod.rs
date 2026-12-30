@@ -18,14 +18,14 @@ mod wifi;
 
 use crate::modules::battery::{BatteryModule, BatteryStatus};
 use crate::modules::brightness::BrightnessModule;
-use crate::modules::network::NetworkModule;
+use crate::modules::network::NetworkFeed;
 use crate::modules::volume::VolumeModule;
-use crate::popup_catcher::{open_catchers_for, register_entity, PopupCatcher, PopupKind};
+use crate::popup_catcher;
 use chrono::{Datelike, Local, Timelike};
 use gpui::{
     actions, div, layer_shell::*, point, prelude::*, px, AppContext, Bounds, Context, DisplayId,
     Entity, KeyBinding, MouseButton, Size, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions,
+    WindowKind, WindowOptions,
 };
 use panel::QuickSettingsPanel;
 use std::time::Duration;
@@ -59,7 +59,7 @@ pub(super) struct Modules {
     pub(super) volume: Entity<VolumeModule>,
     pub(super) brightness: Entity<BrightnessModule>,
     pub(super) battery: Entity<BatteryModule>,
-    pub(super) network: Entity<NetworkModule>,
+    pub(super) network: Entity<NetworkFeed>,
 }
 
 #[derive(Clone, Copy)]
@@ -91,32 +91,26 @@ impl PillsState {
 }
 
 pub struct QuickSettingsModule {
-    display_id: Option<DisplayId>,
+    display_id: DisplayId,
     modules: Modules,
-    open: Option<OpenPanel>,
-    close_tx: async_channel::Sender<()>,
-    popup_kind: PopupKind,
-}
-
-struct OpenPanel {
-    panel: WindowHandle<QuickSettingsPanel>,
-    catchers: Vec<WindowHandle<PopupCatcher>>,
 }
 
 impl QuickSettingsModule {
     pub fn new(
-        display_id: Option<DisplayId>,
+        display_id: DisplayId,
         volume: Entity<VolumeModule>,
         brightness: Entity<BrightnessModule>,
         battery: Entity<BatteryModule>,
-        network: Entity<NetworkModule>,
+        network: Entity<NetworkFeed>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
 
         // Re-render once a minute so the clock in the cluster stays current.
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(30)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
             if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;
             }
@@ -130,8 +124,6 @@ impl QuickSettingsModule {
         cx.observe(&battery, |_, _, cx| cx.notify()).detach();
         cx.observe(&network, |_, _, cx| cx.notify()).detach();
 
-        let (popup_kind, close_tx) = register_entity(cx, |m: &mut Self, cx| m.close(cx));
-
         Self {
             display_id,
             modules: Modules {
@@ -140,29 +132,13 @@ impl QuickSettingsModule {
                 battery,
                 network,
             },
-            open: None,
-            close_tx,
-            popup_kind,
-        }
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if let Some(open) = self.open.take() {
-            let _ = open.panel.update(cx, |panel, window, cx_panel| {
-                panel.close_all_osd(cx_panel);
-                window.remove_window();
-            });
-            crate::popup_catcher::close_catchers(cx, open.catchers);
-            cx.notify();
         }
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        if self.open.is_some() {
-            self.close(cx);
+        if popup_catcher::dismiss_owned(cx) {
             return;
         }
-        crate::popup_catcher::dismiss_others(cx, self.popup_kind);
 
         let opts = WindowOptions {
             titlebar: None,
@@ -170,7 +146,7 @@ impl QuickSettingsModule {
                 origin: point(px(0.), px(0.)),
                 size: Size::new(px(PANEL_W), px(PANEL_H_INITIAL)),
             })),
-            display_id: self.display_id,
+            display_id: Some(self.display_id),
             app_id: Some("zbar-quicksettings".to_string()),
             window_background: WindowBackgroundAppearance::Opaque,
             kind: WindowKind::LayerShell(LayerShellOptions {
@@ -185,21 +161,10 @@ impl QuickSettingsModule {
             ..Default::default()
         };
 
-        let catchers =
-            open_catchers_for(cx, "zbar-quicksettings-catcher", self.close_tx.clone());
         let modules = self.modules.clone();
-        match cx.open_window(opts, |_, cx| {
+        popup_catcher::open(cx, "zbar-quicksettings-catcher", opts, |cx| {
             cx.new(|cx| QuickSettingsPanel::new(modules, cx))
-        }) {
-            Ok(panel) => {
-                self.open = Some(OpenPanel { panel, catchers });
-                cx.notify();
-            }
-            Err(e) => {
-                tracing::warn!("quicksettings: failed to open panel: {e}");
-                crate::popup_catcher::close_catchers(cx, catchers);
-            }
-        }
+        });
     }
 }
 

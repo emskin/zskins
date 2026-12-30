@@ -13,6 +13,7 @@ use super::widgets::{
 use super::wifi::{scan_wifi_networks, signal_bars, wifi_row_view, WifiEntry};
 use super::{Modules, PillsState, Back, Dismiss, PANEL_W, SLIDER_TRACK_LEFT_PX, SLIDER_TRACK_W_PX};
 use crate::modules::volume::VolumeModule;
+use crate::outputs::BarWindows;
 use crate::theme;
 use gpui::{
     div, layer_shell::*, prelude::*, px, App, AppContext, Bounds, Context, DisplayId, FocusHandle,
@@ -46,6 +47,8 @@ pub(super) enum SliderKind {
     Volume,
 }
 
+type BrightnessRow = (Option<DisplayId>, String, u32);
+
 pub struct QuickSettingsPanel {
     pub(super) modules: Modules,
     pub(super) view: View,
@@ -74,6 +77,7 @@ pub(super) struct OsdHandle {
 
 impl QuickSettingsPanel {
     pub(super) fn new(modules: Modules, cx: &mut Context<Self>) -> Self {
+        cx.on_release(Self::close_all_osd).detach();
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
         cx.observe(&modules.volume, |_, _, cx| cx.notify()).detach();
         cx.observe(&modules.brightness, |_, _, cx| cx.notify()).detach();
@@ -200,7 +204,7 @@ impl QuickSettingsPanel {
                 // slider row: py 6*2 + h 24 = 36
                 // mt 10 + N brightness sliders (36 each) + gaps between
                 // sliders (6 each) + the single volume slider (36).
-                let n_bri = n_brightness.max(1) as f32;
+                let n_bri = n_brightness as f32;
                 let sliders = 10.0 + n_bri * 36.0 + n_bri * 6.0 + 36.0;
                 // nav row: py 10*2 + body 13*1.5+12*1.5=37.5 ≈ 58
                 let rows = 8.0 + 58.0 + 2.0 + 58.0;
@@ -249,8 +253,10 @@ impl Render for QuickSettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         self.ensure_scan_for_view(cx);
+        let brightness_rows = self.brightness_rows(cx);
+        let n_brightness = brightness_rows.len();
         let inner = match self.view {
-            View::Main => self.render_main(cx).into_any_element(),
+            View::Main => self.render_main(brightness_rows, cx).into_any_element(),
             View::Wifi => self.render_wifi(cx).into_any_element(),
             View::Bluetooth => self.render_bluetooth(cx).into_any_element(),
         };
@@ -258,7 +264,6 @@ impl Render for QuickSettingsPanel {
         // Adaptive height: each view has different content; resize the
         // layer surface so its bottom hugs the content.
         let has_battery = self.modules.battery.read(cx).capacity().is_some();
-        let n_brightness = self.modules.brightness.read(cx).displays().len().max(1);
         let desired = self.desired_height(has_battery, n_brightness);
         let current_h = f32::from(window.viewport_size().height);
         if (current_h - desired).abs() > 0.5 {
@@ -352,38 +357,39 @@ impl Render for QuickSettingsPanel {
 }
 
 impl QuickSettingsPanel {
-    fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn brightness_rows(&self, cx: &App) -> Vec<BrightnessRow> {
+        let brightness = self.modules.brightness.read(cx);
+        let displays = brightness.displays();
+        if displays.iter().all(|d| d.display_id.is_none()) {
+            return vec![(
+                None,
+                "屏幕亮度".to_string(),
+                brightness.percent().unwrap_or(0),
+            )];
+        }
+
+        // A disconnected DDC monitor retains its worker for reconnection.
+        // Never send an OSD to its old output or treat it as an all-screen slider.
+        let bars = cx.global::<BarWindows>();
+        displays
+            .iter()
+            .filter_map(|d| {
+                let id = d.display_id.filter(|id| bars.is_live(*id))?;
+                Some((
+                    Some(id),
+                    brightness.label_for(id)?,
+                    brightness.percent_for(id).unwrap_or(0),
+                ))
+            })
+            .collect()
+    }
+
+    fn render_main(
+        &mut self,
+        brightness_rows: Vec<BrightnessRow>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        // Snapshot every brightness target (one entry per DDC display,
-        // or a single backlight entry).
-        let brightness_rows: Vec<(Option<DisplayId>, String, u32)> = {
-            let bri = self.modules.brightness.read(cx);
-            let displays = bri.displays();
-            if displays.is_empty() {
-                vec![(
-                    None,
-                    "屏幕亮度".to_string(),
-                    bri.percent().unwrap_or(0),
-                )]
-            } else {
-                displays
-                    .iter()
-                    .map(|d| {
-                        let label = if d.model == d.connector {
-                            d.connector.clone()
-                        } else {
-                            format!("{} ({})", d.model, d.connector)
-                        };
-                        let pct = d
-                            .display_id
-                            .and_then(|id| bri.percent_for(id))
-                            .or_else(|| bri.percent())
-                            .unwrap_or(0);
-                        (d.display_id, label, pct)
-                    })
-                    .collect()
-            }
-        };
         let (vol_pct_raw, _vol_muted) = {
             let v = self.modules.volume.read(cx);
             (v.percent().unwrap_or(0), v.is_muted())
@@ -930,6 +936,9 @@ impl QuickSettingsPanel {
         pct: u32,
         cx: &mut Context<Self>,
     ) {
+        if !cx.global::<BarWindows>().is_live(display_id) {
+            return;
+        }
         if let Some(handle) = self.osd_windows.get_mut(&display_id) {
             let label = label.to_string();
             let _ = handle.window.update(cx, |osd, _w, cx| {

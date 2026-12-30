@@ -2,33 +2,24 @@ use crate::modules::network_popup::NetworkPopup;
 use crate::net_info::{self, format_rate_short, IfaceSnapshot, NetEvent};
 use crate::theme;
 use gpui::{
-    div, layer_shell::*, point, px, AppContext, Bounds, Context, DisplayId, InteractiveElement,
-    IntoElement, ParentElement, Render, Size, StatefulInteractiveElement, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, layer_shell::*, point, px, AppContext, Bounds, Context, DisplayId, Entity,
+    InteractiveElement, IntoElement, ParentElement, Render, Size, StatefulInteractiveElement,
+    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use std::collections::HashMap;
 use ztheme::Theme;
 
-pub struct NetworkModule {
+/// One netlink worker feeds all bars and their detail popups.
+#[derive(Default)]
+pub struct NetworkFeed {
     interfaces: Vec<IfaceSnapshot>,
     rates: HashMap<u32, (f64, f64)>,
-    display_id: Option<DisplayId>,
-    open: Option<OpenPopup>,
-    close_tx: async_channel::Sender<()>,
-    popup_kind: crate::popup_catcher::PopupKind,
 }
 
-struct OpenPopup {
-    popup: WindowHandle<NetworkPopup>,
-    catchers: Vec<WindowHandle<crate::popup_catcher::PopupCatcher>>,
-}
-
-impl NetworkModule {
-    pub fn new(display_id: Option<DisplayId>, cx: &mut Context<Self>) -> Self {
+impl NetworkFeed {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::bounded::<NetEvent>(8);
         net_info::spawn_netlink_worker(tx);
-
-        cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
 
         cx.spawn(async move |this, cx| {
             while let Ok(evt) = rx.recv().await {
@@ -55,34 +46,41 @@ impl NetworkModule {
         })
         .detach();
 
-        let (popup_kind, close_tx) =
-            crate::popup_catcher::register_entity(cx, |m, cx| m.close_popup(cx));
+        Self::default()
+    }
 
-        NetworkModule {
-            interfaces: Vec::new(),
-            rates: HashMap::new(),
-            display_id,
-            open: None,
-            close_tx,
-            popup_kind,
-        }
+    pub(super) fn rates_for(&self, index: u32) -> (f64, f64) {
+        self.rates.get(&index).copied().unwrap_or_default()
+    }
+
+    pub fn interfaces(&self) -> &[IfaceSnapshot] {
+        &self.interfaces
+    }
+}
+
+pub struct NetworkModule {
+    display_id: DisplayId,
+    feed: Entity<NetworkFeed>,
+}
+
+impl NetworkModule {
+    pub fn new(display_id: DisplayId, feed: Entity<NetworkFeed>, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+        cx.observe(&feed, |_, _, cx| cx.notify()).detach();
+        Self { display_id, feed }
     }
 
     fn open_popup(&mut self, cx: &mut Context<Self>) {
-        if self.open.is_some() {
+        if crate::popup_catcher::is_open(cx) {
             return;
         }
-        crate::popup_catcher::dismiss_others(cx, self.popup_kind);
-        let (tx, rx) = async_channel::bounded::<NetEvent>(8);
-        net_info::spawn_netlink_worker(tx);
-
         let opts = WindowOptions {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(0.), px(0.)),
                 size: Size::new(px(420.), px(260.)),
             })),
-            display_id: self.display_id,
+            display_id: Some(self.display_id),
             app_id: Some("zbar-netinfo".to_string()),
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
@@ -98,34 +96,9 @@ impl NetworkModule {
             ..Default::default()
         };
 
-        let catchers = crate::popup_catcher::open_catchers_for(
-            cx,
-            "zbar-netinfo-catcher",
-            self.close_tx.clone(),
-        );
-
-        match cx.open_window(opts, |_, cx| cx.new(|cx| NetworkPopup::new(rx, cx))) {
-            Ok(popup) => {
-                self.open = Some(OpenPopup { popup, catchers });
-                cx.notify();
-            }
-            Err(e) => {
-                tracing::warn!("failed to open network popup: {e}");
-                crate::popup_catcher::close_catchers(cx, catchers);
-            }
-        }
-    }
-
-    fn close_popup(&mut self, cx: &mut Context<Self>) {
-        if let Some(open) = self.open.take() {
-            let _ = open.popup.update(cx, |_, window, _| window.remove_window());
-            crate::popup_catcher::close_catchers(cx, open.catchers);
-            cx.notify();
-        }
-    }
-
-    pub fn interfaces(&self) -> &[IfaceSnapshot] {
-        &self.interfaces
+        crate::popup_catcher::open(cx, "zbar-netinfo-catcher", opts, |cx| {
+            cx.new(|cx| NetworkPopup::new(self.feed.clone(), cx))
+        });
     }
 }
 
@@ -146,8 +119,9 @@ impl Render for NetworkModule {
         let entity = cx.entity().clone();
         let t = *cx.global::<Theme>();
 
+        let feed = self.feed.read(cx);
         let physicals: Vec<&IfaceSnapshot> =
-            self.interfaces.iter().filter(|i| i.is_physical).collect();
+            feed.interfaces.iter().filter(|i| i.is_physical).collect();
 
         let mut row = div()
             .id("zbar-network-row")
@@ -161,7 +135,7 @@ impl Render for NetworkModule {
                     if hovered {
                         m.open_popup(cx);
                     } else {
-                        m.close_popup(cx);
+                        crate::popup_catcher::dismiss_owned(cx);
                     }
                 });
             });
@@ -196,7 +170,7 @@ impl Render for NetworkModule {
                 .child(div().text_color(text_color).child(label));
 
             if up {
-                let (rx, tx) = self.rates.get(&idx).copied().unwrap_or((0.0, 0.0));
+                let (rx, tx) = feed.rates_for(idx);
                 let rate = format!("↓{} ↑{}", format_rate_short(rx), format_rate_short(tx));
                 pill = pill.child(
                     div()

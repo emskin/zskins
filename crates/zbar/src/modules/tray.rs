@@ -35,31 +35,7 @@ pub struct TrayModule {
     items: BTreeMap<String, TrayItem>,
     activate_tx: async_channel::Sender<ActivateReq>,
     menu_click_tx: async_channel::Sender<tray_menu::MenuClickReq>,
-    /// For sending CloseMenu from popup back to ourselves.
-    self_tx: async_channel::Sender<TrayMsg>,
-    display_id: Option<gpui::DisplayId>,
-    /// The display the bar currently being rendered lives on. Bars call
-    /// `set_render_display` before painting their tray section so the
-    /// right-click handlers in the element tree capture the correct
-    /// `DisplayId` for popup placement. (GPUI layer-shell windows do not
-    /// expose their bound output, so we route this via the parent bar.)
-    render_display: Option<gpui::DisplayId>,
-    /// Token from `popup_catcher::register`, used to opt out of our own
-    /// dismiss broadcast when opening a new menu.
-    popup_kind: crate::popup_catcher::PopupKind,
-    /// Currently-open context menu: the item address, popup handle, and a
-    /// transparent full-screen catcher window that dismisses the menu on
-    /// any click outside the menu body. All three are kept together to
-    /// prevent them drifting out of sync.
-    open_menu: Option<OpenMenu>,
-}
-
-struct OpenMenu {
-    addr: String,
-    popup: gpui::WindowHandle<tray_menu::TrayMenuPopup>,
-    /// One transparent full-screen catcher per output, so a click on *any*
-    /// display dismisses the menu — not just the display the popup lives on.
-    catchers: Vec<gpui::WindowHandle<crate::popup_catcher::PopupCatcher>>,
+    last_menu: Option<(gpui::WindowId, String)>,
 }
 
 struct TrayItem {
@@ -129,7 +105,6 @@ pub(crate) enum TrayMsg {
         status: ItemStatus,
         tooltip: Option<Tooltip>,
     },
-    CloseMenu,
     UpdateIcon(String, Option<TrayIcon>),
     UpdateStatus(String, ItemStatus),
     UpdateTooltip(String, Option<Tooltip>),
@@ -140,7 +115,7 @@ pub(crate) enum TrayMsg {
         menu_path: String,
         items: Vec<tray_menu::MenuItem>,
         click_x: f32,
-        display_id: Option<gpui::DisplayId>,
+        bar: gpui::WindowId,
     },
 }
 
@@ -151,7 +126,7 @@ enum ActivateReq {
     /// Right-click: fetch and show context menu. Carries click X for
     /// positioning and the display the click happened on so the popup
     /// can open on the same output.
-    Menu(String, f32, Option<gpui::DisplayId>),
+    Menu(String, f32, gpui::WindowId),
     /// Scroll: forward wheel delta to app (e.g. pavucontrol volume,
     /// Telegram chat switching). Orientation is "vertical" or "horizontal".
     Scroll(String, i32, &'static str),
@@ -226,35 +201,10 @@ trait StatusNotifierItem {
 // ---------------------------------------------------------------------------
 
 impl TrayModule {
-    fn close_menu(&mut self, cx: &mut gpui::App) {
-        if let Some(open) = self.open_menu.take() {
-            let _ = open.popup.update(cx, |_, window, _| window.remove_window());
-            for catcher in open.catchers {
-                let _ = catcher.update(cx, |_, window, _| window.remove_window());
-            }
-        }
-    }
-
-    fn close_menu_and_notify(&mut self, cx: &mut Context<Self>) {
-        let was_open = self.open_menu.is_some();
-        self.close_menu(cx);
-        if was_open {
-            cx.notify();
-        }
-    }
-
-    pub fn new(display_id: Option<gpui::DisplayId>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::bounded::<TrayMsg>(32);
-        let self_tx = tx.clone();
         let (activate_tx, activate_rx) = async_channel::bounded::<ActivateReq>(8);
         let (menu_click_tx, menu_click_rx) = async_channel::bounded::<tray_menu::MenuClickReq>(8);
-
-        // Cross-module dismissal: settings/network call `dismiss_others` and
-        // we feed the signal into our own `TrayMsg::CloseMenu` drain.
-        let (popup_kind, _) =
-            crate::popup_catcher::register_entity(cx, move |m: &mut TrayModule, _| {
-                let _ = m.self_tx.try_send(TrayMsg::CloseMenu);
-            });
 
         // Bridge ztheme's global `Theme` to the tray-sni thread:
         // 1) `fg_hex_state` exposes the current symbolic-icon recolor target
@@ -340,51 +290,37 @@ impl TrayModule {
                                 cx.notify();
                             }
                         }
-                        TrayMsg::CloseMenu => {
-                            m.close_menu_and_notify(cx);
-                        }
                         TrayMsg::MenuReady {
                             addr,
                             menu_path,
                             items,
                             click_x,
-                            display_id,
+                            bar,
                         } => {
-                            // Toggle: if same addr menu is already open, just close.
-                            if m.open_menu.as_ref().map(|o| o.addr.as_str()) == Some(&addr) {
-                                m.close_menu_and_notify(cx);
+                            // The output may have disappeared while D-Bus fetched the layout.
+                            let Some(display) = cx
+                                .global::<crate::outputs::BarWindows>()
+                                .display_for_window(bar)
+                            else {
+                                return;
+                            };
+                            if m.last_menu
+                                .as_ref()
+                                .is_some_and(|(id, item)| *id == bar && *item == addr)
+                                && crate::popup_catcher::dismiss_owned(cx)
+                            {
                                 return;
                             }
-                            m.close_menu(cx);
-                            // Dismiss other popups (settings, network) so
-                            // only the tray menu remains on screen.
-                            crate::popup_catcher::dismiss_others(cx, m.popup_kind);
-                            // Prefer the display the click came from; fall
-                            // back to the tray module's seed display so the
-                            // popup still has a home if no display was
-                            // captured (e.g. headless test path).
-                            let popup_display = display_id.or(m.display_id);
-                            if let Some((popup, catchers)) = tray_menu::open_menu_popup(
+                            m.last_menu = Some((bar, addr.clone()));
+                            tray_menu::open_menu_popup(
                                 cx,
                                 items,
-                                addr.clone(),
+                                addr,
                                 menu_path,
                                 m.menu_click_tx.clone(),
-                                m.self_tx.clone(),
-                                popup_display,
+                                display,
                                 click_x,
-                            ) {
-                                m.open_menu = Some(OpenMenu {
-                                    addr,
-                                    popup,
-                                    catchers,
-                                });
-                                // Re-render so all bar instances drop their
-                                // tooltip wiring while the menu is up.
-                                cx.notify();
-                            } else {
-                                tracing::warn!("tray: open_menu_popup returned None");
-                            }
+                            );
                         }
                     })
                     .is_err()
@@ -413,19 +349,8 @@ impl TrayModule {
             items: BTreeMap::new(),
             activate_tx,
             menu_click_tx,
-            self_tx,
-            display_id,
-            render_display: display_id,
-            popup_kind,
-            open_menu: None,
+            last_menu: None,
         }
-    }
-
-    /// Bar uses this to declare which display the upcoming render call is
-    /// for. Right-click handlers in tray's element tree close over the
-    /// current value so they capture the correct display per bar.
-    pub fn set_render_display(&mut self, display_id: Option<gpui::DisplayId>) {
-        self.render_display = display_id;
     }
 }
 
@@ -882,7 +807,7 @@ async fn handle_activate(
     let addr = req.addr();
 
     match req {
-        ActivateReq::Menu(_, click_x, display_id) => {
+        ActivateReq::Menu(_, click_x, bar) => {
             if let Some(menu_path) = meta.and_then(|m| m.menu_path.as_ref()) {
                 match tray_menu::fetch_menu(conn, addr, menu_path).await {
                     Ok(menu_items) => {
@@ -892,7 +817,7 @@ async fn handle_activate(
                                 menu_path: menu_path.clone(),
                                 items: menu_items,
                                 click_x,
-                                display_id,
+                                bar,
                             })
                             .await;
                     }
@@ -1566,8 +1491,8 @@ fn render_argb_pixmap(w: i32, h: i32, pixels: &[u8]) -> Option<Arc<RenderImage>>
 /// bytes (`[B, G, R, A]` per pixel) as required by GPUI's `RenderImage`.
 fn argb_be_to_bgra(pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks_exact(4) {
-        out.extend_from_slice(&[chunk[3], chunk[2], chunk[1], chunk[0]]);
+    for &[a, r, g, b] in pixels.as_chunks::<4>().0 {
+        out.extend_from_slice(&[b, g, r, a]);
     }
     out
 }
@@ -1626,7 +1551,7 @@ impl Render for TrayModule {
         // GPUI keeps the hover tooltip drawn on the bar (it's painted in
         // the bar's window, not the menu overlay), so the menu and the
         // tooltip end up on screen together.
-        let menu_open = self.open_menu.is_some();
+        let menu_open = crate::popup_catcher::is_open(cx);
 
         for (addr, item) in &self.items {
             // Passive items are hidden per SNI spec.
@@ -1637,11 +1562,9 @@ impl Render for TrayModule {
             let activate_tx = self.activate_tx.clone();
             let activate_tx_menu = self.activate_tx.clone();
             let activate_tx_scroll = self.activate_tx.clone();
-            let self_tx = self.self_tx.clone();
             let addr_click = addr.clone();
             let addr_menu = addr.clone();
             let addr_scroll = addr.clone();
-            let render_display_for_click = self.render_display;
 
             let base = div()
                 .id(gpui::ElementId::Name(addr.clone().into()))
@@ -1649,17 +1572,16 @@ impl Render for TrayModule {
                 .rounded_sm()
                 .hover(move |s| s.bg(t.surface_hover))
                 .p(gpui::px(2.0))
-                .on_mouse_down(MouseButton::Left, move |_, _, _cx| {
-                    // Close any open menu first.
-                    let _ = self_tx.try_send(TrayMsg::CloseMenu);
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    crate::popup_catcher::dismiss(cx);
                     let _ = activate_tx.try_send(ActivateReq::Default(addr_click.clone()));
                 })
-                .on_mouse_down(MouseButton::Right, move |ev, _window, _cx| {
+                .on_mouse_down(MouseButton::Right, move |ev, window, _cx| {
                     let x: f32 = ev.position.x.into();
                     let _ = activate_tx_menu.try_send(ActivateReq::Menu(
                         addr_menu.clone(),
                         x,
-                        render_display_for_click,
+                        window.window_handle().window_id(),
                     ));
                 })
                 .on_scroll_wheel(move |ev, _window, _cx| {
